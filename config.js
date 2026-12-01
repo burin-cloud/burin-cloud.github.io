@@ -11,5 +11,5 @@ window.BURIN_CONFIG = {
   turnstileKey: '0x4AAAAAAGQWvTntwTeDwMxR',
   consent: true,
   privacyOwner: 'Sarayut Pantian',
-  privacyContact: 's1pantian@gmail.com'
+  privacyContact: 'support@burinwebapp.com'
 };
