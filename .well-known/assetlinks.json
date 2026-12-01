@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.burinwebapp.burin",
+      "sha256_cert_fingerprints": [
+        "EA:D0:5B:67:67:56:EB:F8:03:CA:A7:19:B9:6A:38:DC:77:5C:6C:F8:10:AD:A0:52:8E:95:49:AE:3F:CF:AE:8D"
+      ]
+    }
+  }
+]
