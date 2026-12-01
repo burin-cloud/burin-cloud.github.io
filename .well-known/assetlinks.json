@@ -7,7 +7,9 @@
       "namespace": "android_app",
       "package_name": "com.burinwebapp.burin",
       "sha256_cert_fingerprints": [
-        "EA:D0:5B:67:67:56:EB:F8:03:CA:A7:19:B9:6A:38:DC:77:5C:6C:F8:10:AD:A0:52:8E:95:49:AE:3F:CF:AE:8D"
+        "EA:D0:5B:67:67:56:EB:F8:03:CA:A7:19:B9:6A:38:DC:77:5C:6C:F8:10:AD:A0:52:8E:95:49:AE:3F:CF:AE:8D",
+        "EF:B3:90:F3:82:CF:2B:30:E7:72:9B:61:8D:1E:78:8D:E1:8D:4A:60:68:F0:DE:13:2D:37:2B:9A:EB:42:CF:C9",
+        "84:34:6A:E5:2C:EB:1C:32:2D:07:1F:48:66:5E:97:46:F3:A2:D9:DD:C8:19:AB:66:95:04:A9:F4:FF:9F:B5:40"
       ]
     }
   }
