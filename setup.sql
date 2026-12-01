@@ -1,6 +1,6 @@
 -- BURIN : ตั้งค่าฐานข้อมูล Supabase
 -- วางทั้งไฟล์นี้ใน SQL Editor ของโปรเจกต์ แล้วกด Run รันซ้ำได้ไม่เสียหาย และไม่ลบข้อมูลที่มีอยู่
--- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
+-- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
 -- ทุกส่วนรันในคราวเดียว ถ้าส่วนใดไม่สำเร็จ ฐานข้อมูลจะกลับเป็นเหมือนก่อนรัน
 
 begin;
@@ -1168,5 +1168,203 @@ select u.id, left(coalesce(u.raw_user_meta_data -> 'consent' ->> 'v', ''), 20), 
 from auth.users u
 where jsonb_typeof(u.raw_user_meta_data -> 'consent') = 'object'
   and not exists (select 1 from public.consents c where c.owner = u.id);
+
+-- ======== 009_purchases.sql ========
+
+-- 009_purchases.sql: purchases in the app stores write the plan of the account (task 4.4)
+-- Builds on 002_central.sql, 005_plans.sql and 006_limits.sql. Safe to run again; adds tables, columns and functions,
+-- never drops a table or deletes a row of people's work.
+--
+-- Who writes: only the server function "store" (supabase/functions/store, with the service role). It asks Apple or
+-- Google itself what was bought (never trusts what the device says), then calls store_record() below. The account reads
+-- its own purchases (my_purchases) and its plan (my_plan of 005) but can write neither.
+--
+-- What each product gives is the table store_products (the owner of the project may change it in the Table Editor):
+--   kind 'plan'  a subscription: the plan while it runs (presenter or creator)
+--   kind 'life'  bought once (the first-edition offer): creator with no end, and quota bytes of its own (5 GB)
+--   kind 'space' a yearly subscription only for those who bought once: more bytes while it runs; when it ends the
+--                limit goes back to 5 GB, nothing is deleted, only writing more waits (002's quota rules)
+-- store_apply() works the plan out again from every purchase of the account, so the order the store tells things in
+-- does not matter, and a refund or an ended subscription takes the plan away by itself.
+-- A plan given by hand (plan_source 'grant' or empty) is kept when it is better than what was bought.
+-- A purchase belongs to the account that bought it (Apple appAccountToken, Google obfuscatedAccountId). Restoring it
+-- on another account is refused (BURIN_OWNED); the owner of the project can move it by changing purchases.owner.
+
+create table if not exists public.store_products (
+  product text primary key,
+  kind text not null check (kind in ('plan', 'life', 'space')),
+  plan text check (plan is null or plan in ('presenter', 'creator')),
+  bytes bigint,
+  note text
+);
+comment on table public.store_products is 'what each product of App Store and Google Play gives (009_purchases.sql); the same product ids in both stores';
+alter table public.store_products enable row level security;
+drop policy if exists "store_products: anyone reads" on public.store_products;
+create policy "store_products: anyone reads" on public.store_products for select to anon, authenticated using (true);
+revoke all on public.store_products from anon, authenticated;
+grant select on public.store_products to anon, authenticated;
+insert into public.store_products (product, kind, plan, bytes, note) values
+  ('com.burinwebapp.burin.presenter.month', 'plan', 'presenter', null, 'ผู้นำเสนอ รายเดือน 99 บาท'),
+  ('com.burinwebapp.burin.presenter.year', 'plan', 'presenter', null, 'ผู้นำเสนอ รายปี 890 บาท'),
+  ('com.burinwebapp.burin.creator.month', 'plan', 'creator', null, 'ผู้สร้างสื่อ รายเดือน 199 บาท ทดลอง 30 วัน'),
+  ('com.burinwebapp.burin.creator.year', 'plan', 'creator', null, 'ผู้สร้างสื่อ รายปี 1,790 บาท ทดลอง 30 วัน'),
+  ('com.burinwebapp.burin.lifetime', 'life', 'creator', 5368709120, 'ซื้อขาดรุ่นแรก 2,990 บาท ผู้สร้างสื่อ 5 GB'),
+  ('com.burinwebapp.burin.space20.year', 'space', null, 21474836480, 'พื้นที่เพิ่ม 20 GB ต่อปี 490 บาท สำหรับผู้ที่ซื้อขาด')
+on conflict (product) do nothing;
+
+insert into public.burin_settings (key, value, note) values
+  ('life_max', '500', 'how many may buy the first-edition offer (bought once); empty: no limit'),
+  ('life_until', null, 'the last time the first-edition offer is shown (ISO time); empty: no end date')
+on conflict (key) do nothing;
+
+create table if not exists public.purchases (
+  store text not null check (store in ('apple', 'google')),
+  ref text not null check (char_length(ref) between 1 and 400),
+  owner uuid not null references auth.users (id) on delete cascade,
+  product text not null check (char_length(product) <= 200),
+  until timestamptz,
+  state text not null default 'active' check (state in ('active', 'grace', 'pending', 'expired', 'revoked', 'replaced')),
+  trial boolean not null default false,
+  env text not null default '' check (char_length(env) <= 20), -- 'production' or 'sandbox' (a test purchase: TestFlight, App Review, Play testers)
+  first_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (store, ref)
+);
+comment on table public.purchases is 'each purchase in App Store or Google Play as the store last told the server function (009_purchases.sql). ref: Apple original transaction id, Google purchase token';
+comment on column public.purchases.until is 'when it ends (the store''s expiry); empty: bought once, no end';
+create index if not exists purchases_owner on public.purchases (owner);
+alter table public.purchases enable row level security;
+drop policy if exists "purchases: read own" on public.purchases;
+create policy "purchases: read own" on public.purchases for select to authenticated using (owner = auth.uid());
+-- read through my_purchases() only
+revoke all on public.purchases from anon, authenticated;
+
+-- who set the bytes of account_limits: 'store' (this file) is taken away again when nothing bought gives bytes
+alter table public.account_limits add column if not exists quota_source text;
+comment on column public.account_limits.quota_source is 'store: quota_bytes comes from a purchase (009_purchases.sql); empty: set by hand';
+
+create or replace function public.plan_rank(p text) returns int
+language sql immutable as $$ select case p when 'creator' then 2 when 'presenter' then 1 else 0 end $$;
+
+-- a purchase that counts now
+create or replace function public.purchase_live(p public.purchases) returns boolean
+language sql stable as $$ select p.state in ('active', 'grace') and (p.until is null or p.until > now()) $$;
+
+-- work the plan and the bytes of an account out again from all its purchases
+create or replace function public.store_apply(p_owner uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  l public.account_limits%rowtype;
+  life record; sub record; space_b bigint; had boolean;
+  hand boolean; new_plan text; new_until timestamptz; new_src text; new_ref text;
+begin
+  select * into l from public.account_limits where owner = p_owner;
+  had := found;
+  select p.store, p.ref, p.until, s.plan, coalesce(s.bytes, 0) as bytes into life
+    from public.purchases p join public.store_products s on s.product = p.product
+    where p.owner = p_owner and s.kind = 'life' and public.purchase_live(p) order by p.first_at limit 1;
+  select p.store, p.ref, p.until, s.plan into sub
+    from public.purchases p join public.store_products s on s.product = p.product
+    where p.owner = p_owner and s.kind = 'plan' and public.purchase_live(p)
+    order by public.plan_rank(s.plan) desc, p.until desc nulls first limit 1;
+  select coalesce(sum(s.bytes), 0) into space_b
+    from public.purchases p join public.store_products s on s.product = p.product
+    where p.owner = p_owner and s.kind = 'space' and public.purchase_live(p);
+
+  if life.store is not null then
+    -- until is empty when bought for real; a test purchase of the store (sandbox) is given a few days only
+    new_plan := coalesce(life.plan, 'creator'); new_until := life.until; new_src := life.store; new_ref := life.ref;
+  elsif sub.store is not null then
+    new_plan := sub.plan; new_until := sub.until; new_src := sub.store; new_ref := sub.ref;
+  end if;
+
+  -- a plan given by hand that still runs and is at least as good stays
+  hand := had and coalesce(l.plan_source, '') not in ('apple', 'google') and l.plan in ('presenter', 'creator')
+    and (l.plan_until is null or l.plan_until > now());
+  if hand and (new_plan is null or public.plan_rank(l.plan) > public.plan_rank(new_plan)
+      or (public.plan_rank(l.plan) = public.plan_rank(new_plan) and (l.plan_until is null or (new_until is not null and l.plan_until >= new_until)))) then
+    new_plan := null; new_src := null;
+  elsif new_plan is null and had and l.plan_source in ('apple', 'google') and (l.plan_until is null or l.plan_until > now()) then
+    -- what was bought no longer counts (refund, ended): the plan ends now, the row stays (005: ended counts as free)
+    update public.account_limits set plan_until = now() where owner = p_owner;
+  end if;
+
+  if new_src is not null then
+    insert into public.account_limits (owner, plan, plan_until, plan_source, plan_ref)
+    values (p_owner, new_plan, new_until, new_src, new_ref)
+    on conflict (owner) do update set plan = excluded.plan, plan_until = excluded.plan_until,
+      plan_source = excluded.plan_source, plan_ref = excluded.plan_ref;
+  end if;
+
+  -- bytes: bought once gives its own limit, the yearly space adds to it; taken away when nothing gives bytes
+  if life.store is not null and life.bytes > 0 then
+    insert into public.account_limits (owner, quota_bytes, quota_source) values (p_owner, life.bytes + space_b, 'store')
+    on conflict (owner) do update set quota_bytes = excluded.quota_bytes, quota_source = 'store'
+      where public.account_limits.quota_source = 'store' or public.account_limits.quota_bytes is null;
+  else
+    update public.account_limits set quota_bytes = null, quota_source = null where owner = p_owner and quota_source = 'store';
+  end if;
+end $$;
+
+-- what the server function writes after asking the store. p: { store, ref, owner, product, until, state, trial, env,
+-- replaces }. Answers { ok } or { error: 'owned' } (the purchase belongs to another account) or { error: 'product' }
+create or replace function public.store_record(p jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  v_store text := p ->> 'store'; v_ref text := p ->> 'ref'; v_owner uuid; v_prod text := p ->> 'product';
+  cur public.purchases%rowtype; v_state text := coalesce(nullif(p ->> 'state', ''), 'active'); old_owner uuid;
+begin
+  if v_store not in ('apple', 'google') or coalesce(v_ref, '') = '' then return jsonb_build_object('error', 'bad'); end if;
+  if not exists (select 1 from public.store_products where product = v_prod) then return jsonb_build_object('error', 'product'); end if;
+  select * into cur from public.purchases where store = v_store and ref = v_ref;
+  v_owner := coalesce(cur.owner, nullif(p ->> 'owner', '')::uuid);
+  if v_owner is null then return jsonb_build_object('error', 'owner'); end if;
+  if cur.owner is not null and nullif(p ->> 'owner', '') is not null and (p ->> 'owner')::uuid <> cur.owner then
+    return jsonb_build_object('error', 'owned');
+  end if;
+  insert into public.purchases (store, ref, owner, product, until, state, trial, env)
+  values (v_store, v_ref, v_owner, v_prod, nullif(p ->> 'until', '')::timestamptz, v_state,
+    coalesce((p ->> 'trial')::boolean, false), coalesce(p ->> 'env', ''))
+  on conflict (store, ref) do update set product = excluded.product, until = excluded.until, state = excluded.state,
+    trial = excluded.trial, env = excluded.env, updated_at = now();
+  -- Google: an upgrade or a renewal after a lapse gives a new token that names the old one
+  if coalesce(p ->> 'replaces', '') <> '' then
+    update public.purchases set state = 'replaced', updated_at = now()
+      where store = v_store and ref = p ->> 'replaces' and owner = v_owner returning owner into old_owner;
+  end if;
+  perform public.store_apply(v_owner);
+  return jsonb_build_object('ok', true, 'owner', v_owner);
+end $$;
+
+-- the purchase a store notification is about (the server function asks the store again before writing)
+create or replace function public.store_owner(p_store text, p_ref text) returns uuid
+language sql stable security definer set search_path = public as $$
+  select owner from public.purchases where store = p_store and ref = p_ref;
+$$;
+
+-- whether the first-edition offer (bought once) is still sold: how many are left and until when (the app hides it)
+create or replace function public.store_offer() returns table (life_left bigint, life_until timestamptz, server_now timestamptz)
+language sql stable security definer set search_path = public as $$
+  select case when public.burin_setting('life_max') ~ '^[0-9]{1,9}$' then greatest(0, public.burin_setting('life_max')::bigint
+           - (select count(distinct p.owner) from public.purchases p join public.store_products s on s.product = p.product
+              where s.kind = 'life' and p.state <> 'revoked' and p.env <> 'sandbox')) end,
+         public.ts_or_null(public.burin_setting('life_until')), now();
+$$;
+
+-- the purchases of the signed-in account (for the account sheet and "restore purchases")
+create or replace function public.my_purchases()
+returns table (store text, product text, kind text, plan text, until timestamptz, state text, trial boolean, live boolean)
+language sql stable security definer set search_path = public as $$
+  select p.store, p.product, s.kind, s.plan, p.until, p.state, p.trial, public.purchase_live(p)
+  from public.purchases p left join public.store_products s on s.product = p.product
+  where p.owner = auth.uid() order by p.first_at;
+$$;
+
+revoke all on function public.plan_rank(text), public.purchase_live(public.purchases), public.store_apply(uuid),
+  public.store_record(jsonb), public.store_owner(text, text), public.store_offer(), public.my_purchases() from public, anon, authenticated;
+grant execute on function public.store_apply(uuid), public.store_record(jsonb), public.store_owner(text, text) to service_role;
+grant execute on function public.store_offer() to anon, authenticated, service_role;
+grant execute on function public.my_purchases() to authenticated;
+-- the rules of purchase_live run inside the functions above (security definer), nobody calls it directly
 
 commit;
