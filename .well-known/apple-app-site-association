@@ -1,0 +1,53 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": [
+          "67C6PC8FJN.com.burinwebapp.burin"
+        ],
+        "components": [
+          {
+            "/": "/",
+            "#": "class=*"
+          },
+          {
+            "/": "/",
+            "#": "show=*"
+          },
+          {
+            "/": "/",
+            "#": "lecture=*"
+          },
+          {
+            "/": "/",
+            "#": "hw=*"
+          },
+          {
+            "/": "/",
+            "#": "term=*"
+          },
+          {
+            "/": "/index.html",
+            "#": "class=*"
+          },
+          {
+            "/": "/index.html",
+            "#": "show=*"
+          },
+          {
+            "/": "/index.html",
+            "#": "lecture=*"
+          },
+          {
+            "/": "/index.html",
+            "#": "hw=*"
+          },
+          {
+            "/": "/index.html",
+            "#": "term=*"
+          }
+        ]
+      }
+    ]
+  }
+}
