@@ -1,6 +1,6 @@
 -- BURIN : ตั้งค่าฐานข้อมูล Supabase
 -- วางทั้งไฟล์นี้ใน SQL Editor ของโปรเจกต์ แล้วกด Run รันซ้ำได้ไม่เสียหาย และไม่ลบข้อมูลที่มีอยู่
--- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
+-- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
 -- ทุกส่วนรันในคราวเดียว ถ้าส่วนใดไม่สำเร็จ ฐานข้อมูลจะกลับเป็นเหมือนก่อนรัน
 
 begin;
@@ -1366,5 +1366,624 @@ grant execute on function public.store_apply(uuid), public.store_record(jsonb), 
 grant execute on function public.store_offer() to anon, authenticated, service_role;
 grant execute on function public.my_purchases() to authenticated;
 -- the rules of purchase_live run inside the functions above (security definer), nobody calls it directly
+
+-- ======== 010_free.sql ========
+
+-- 010_free.sql: the free plan for learning with a teacher (owner 2 Dec 2026). Builds on 006_limits.sql (and 002, 005).
+-- Safe to run again; adds settings, a function and a trigger, and replaces four functions of 006 with the same ones
+-- that read the number of devices by plan. Never drops a table or deletes a row of people's work.
+--
+-- The plan the owner chose: on the free plan a learner receives the notebooks of a teacher's live room or shared
+-- lecture without limit and writes on them, makes 3 notebooks of its own (the app also adds no page of its own to a
+-- teacher's notebook), and a teacher has one device (no syncing between devices), a live room of 10 learners for
+-- 30 minutes at a time (the app closes it), 1 class and 3 pieces of work taking hand-ins at once.
+-- Every number is a setting, empty by default, so nothing changes until the owner sets them when selling
+-- (docs/cloud_setup.md part 3.1):
+--   devices_<plan>    devices of an account on that plan (devices_free 1); empty: devices_max as before
+--   notebooks_<plan>  notebooks of its own (notebooks_free 3); a notebook from a teacher (data.from class-... or
+--                     lecture-...) is not counted; one that is there can still be changed
+--   and from 006/007: listeners_free 10, rooms_free 1, open_free 3
+
+insert into public.burin_settings (key, value, note) values
+  ('devices_free', null, 'devices (sign-ins) of a free account; empty: devices_max (central cloud: 1). devices_presenter and devices_creator work the same'),
+  ('notebooks_free', null, 'notebooks of its own a free account keeps, not those from a teacher; empty: no limit (central cloud: 3). notebooks_presenter and notebooks_creator work the same')
+on conflict (key) do nothing;
+
+-- the devices an account may use: its plan's own number, else the one number of every plan; 0: no limit
+create or replace function public.devices_of(p_owner uuid) returns bigint
+language sql stable security definer set search_path = public as $$
+  select coalesce(public.plan_limit(p_owner, 'devices'), public.burin_num('devices_max', 0));
+$$;
+
+-- the same as 006, with the number of devices of the account's plan
+create or replace function public.device_seats(p_owner uuid, p_me uuid)
+returns table (session uuid, made timestamptz, active timestamptz, agent text, screen boolean, idle boolean, seat boolean)
+language sql stable security definer set search_path = public as $$
+  with s as (
+    select x.id, x.created_at as made,
+      greatest(x.created_at, x.updated_at, public.ts_or_null(to_jsonb(x) ->> 'refreshed_at'),
+        (select max(greatest(r.created_at, r.updated_at)) from auth.refresh_tokens r where r.session_id = x.id)) as active,
+      to_jsonb(x) ->> 'user_agent' as agent
+    from auth.sessions x
+    where x.user_id = p_owner and (public.ts_or_null(to_jsonb(x) ->> 'not_after') is null or public.ts_or_null(to_jsonb(x) ->> 'not_after') > now())
+  ), k as (
+    select s.*, coalesce(d.screen, false) as screen,
+      coalesce(s.id is distinct from p_me and public.burin_num('devices_idle_days', 0) > 0
+        and s.active < now() - make_interval(days => public.burin_num('devices_idle_days', 0)::int), false) as idle
+    from s left join public.account_devices d on d.session = s.id and d.owner = p_owner
+  )
+  select k.id, k.made, k.active, k.agent, k.screen, k.idle,
+    not k.screen and not k.idle and public.devices_of(p_owner) > 0
+      and row_number() over (partition by (not k.screen and not k.idle) order by k.made, k.id) <= public.devices_of(p_owner)
+  from k;
+$$;
+
+create or replace function public.device_ok(p_write boolean) returns boolean
+language plpgsql stable security definer set search_path = public as $$
+declare me uuid := auth.uid(); sid uuid;
+begin
+  if me is null or public.devices_of(me) <= 0 then return true; end if;
+  sid := public.my_session();
+  if sid is null then return true; end if;
+  return exists (select 1 from public.device_seats(me, sid) d where d.session = sid and (d.seat or (d.screen and not p_write)));
+end $$;
+
+create or replace function public.device_hello(p_name text, p_kind text, p_screen boolean) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare me uuid := auth.uid(); sid uuid := public.my_session(); mx bigint := public.devices_of(auth.uid()); st text; used bigint;
+begin
+  if me is null then return jsonb_build_object('state', 'signin'); end if;
+  if sid is not null and exists (select 1 from auth.sessions x where x.id = sid and x.user_id = me) then
+    if mx > 0 then
+      begin
+        delete from auth.sessions x where x.user_id = me and x.id <> sid and x.id in (select d.session from public.device_seats(me, sid) d where d.idle);
+      exception when others then null; -- a project that does not let this file sign sessions out: idle ones just do not count
+      end;
+    end if;
+    delete from public.account_devices d where d.owner = me and d.session <> sid and not exists (select 1 from auth.sessions x where x.id = d.session);
+    insert into public.account_devices as d (session, owner, name, kind, screen, seen_at)
+    values (sid, me, left(coalesce(p_name, ''), 40), left(coalesce(p_kind, ''), 40), coalesce(p_screen, false), now())
+    on conflict (session) do update set name = excluded.name, kind = excluded.kind, screen = excluded.screen, seen_at = now()
+    where d.owner = me;
+  end if;
+  if mx <= 0 then return jsonb_build_object('state', 'off'); end if;
+  select count(*) filter (where d.seat) into used from public.device_seats(me, sid) d;
+  select case when sid is null then 'ok' when d.seat then 'ok' when d.screen then 'screen' else 'full' end into st
+  from (select 1) one left join public.device_seats(me, sid) d on d.session = sid;
+  return jsonb_build_object('state', st, 'max', mx, 'used', used);
+end $$;
+
+create or replace function public.my_limits()
+returns table (rooms bigint, rooms_max bigint, open_work bigint, open_max bigint, devices_max bigint)
+language sql stable security definer set search_path = public as $$
+  select (select count(*) from public.docs d where d.owner = m.me and d.path ~ '^classes/[^/]+$'), public.plan_limit(m.me, 'rooms'),
+    (select count(*) from public.assignments a where a.owner = m.me and public.hw_taking(a.open, a.due, a.data)), public.plan_limit(m.me, 'open'),
+    nullif(public.devices_of(m.me), 0)
+  from (select auth.uid() as me) m where m.me is not null;
+$$;
+
+-- notebooks of its own beyond the plan: a new one is refused; one that is there can be changed; a teacher's is not counted
+create or replace function public.notebooks_gate() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare lim bigint;
+begin
+  if new.path !~ '^notebooks/[^/]+$' or coalesce(new.data ->> 'from', '') ~ '^(class|lecture)-' then return new; end if;
+  if exists (select 1 from public.docs d where d.owner = new.owner and d.path = new.path) then return new; end if;
+  lim := public.plan_limit(new.owner, 'notebooks');
+  if lim is not null and (select count(*) from public.docs d where d.owner = new.owner and d.path ~ '^notebooks/[^/]+$'
+      and coalesce(d.data ->> 'from', '') !~ '^(class|lecture)-') >= lim then
+    raise exception 'BURIN_PLAN: this plan keeps % notebooks', lim using errcode = 'P0001', hint = 'notebooks';
+  end if;
+  return new;
+end $$;
+drop trigger if exists burin_notebooks on public.docs;
+create trigger burin_notebooks before insert on public.docs for each row execute function public.notebooks_gate();
+
+revoke all on function public.devices_of(uuid), public.notebooks_gate(), public.device_seats(uuid, uuid) from public, anon, authenticated;
+revoke all on function public.device_ok(boolean), public.device_hello(text, text, boolean), public.my_limits() from public, anon, authenticated;
+grant execute on function public.device_ok(boolean), public.device_hello(text, text, boolean), public.my_limits() to authenticated;
+
+-- ======== 011_learner.sql ========
+
+-- 011_learner.sql: the learner plan (ผู้เรียน), owner 2 Dec 2026: 49 baht a month or 490 a year
+-- Builds on 005, 006, 009 and 010. Safe to run again; adds and replaces functions, deletes nothing.
+--
+-- The plans are no longer one line: a learner has everything for learning and imagining in their own notebooks (own
+-- notebooks without limit, pages in a teacher's notebook, the models, animals, storyboard and AR of creator) but the
+-- tools of a teacher stay at the free level (no audience screen, a live room 30 minutes at a time, classes and work as
+-- free). What the app opens for each plan is decided in the app (PLAN_NEED); the database only knows the plan and the
+-- limits of burin_settings, which take <what>_learner like the other plans:
+--   quota_learner      space of a learner account in bytes (2 GB); used only when quota_bytes has a limit
+--   devices_learner    sign-ins (central cloud: 2)
+--   notebooks_learner  own notebooks (empty: no limit)
+--   rooms_learner, open_learner, listeners_learner (central cloud: 1, 3, 10 as free)
+-- Order for choosing between purchases (plan_rank): creator 3, presenter 2, learner 1, free 0.
+
+alter table public.account_limits drop constraint if exists account_limits_plan_check;
+alter table public.account_limits add constraint account_limits_plan_check check (plan is null or plan in ('free', 'learner', 'presenter', 'creator'));
+comment on column public.account_limits.plan is 'free, learner, presenter or creator; empty: the default in burin_settings (plan_default), else free';
+
+alter table public.store_products drop constraint if exists store_products_plan_check;
+alter table public.store_products add constraint store_products_plan_check check (plan is null or plan in ('learner', 'presenter', 'creator'));
+insert into public.store_products (product, kind, plan, bytes, note) values
+  ('com.burinwebapp.burin.learner.month', 'plan', 'learner', null, 'ผู้เรียน รายเดือน 49 บาท'),
+  ('com.burinwebapp.burin.learner.year', 'plan', 'learner', null, 'ผู้เรียน รายปี 490 บาท')
+on conflict (product) do nothing;
+
+insert into public.burin_settings (key, value, note) values
+  ('quota_learner', '2147483648', 'space of a learner account in bytes (2 GB); used only when quota_bytes has a limit, never less than it'),
+  ('devices_learner', null, 'devices (sign-ins) of a learner account; empty: devices_max (central cloud: 2)'),
+  ('notebooks_learner', null, 'own notebooks of a learner account; empty: no limit'),
+  ('rooms_learner', null, 'classes a learner account may keep; empty: no limit (central cloud: 1, as free)'),
+  ('open_learner', null, 'assignments a learner account has taking work at once; empty: no limit (central cloud: 3, as free)'),
+  ('listeners_learner', null, 'learners at once in a live room of a learner account; empty: no limit (central cloud: 10, as free)')
+on conflict (key) do nothing;
+
+create or replace function public.plan_rank(p text) returns int
+language sql immutable as $$ select case p when 'creator' then 3 when 'presenter' then 2 when 'learner' then 1 else 0 end $$;
+
+-- the plan an account has now (ended or unknown: free); replaces 005's
+create or replace function public.plan_of(p_owner uuid) returns text
+language sql stable security definer set search_path = public as $$
+  select case
+    when l.owner is not null and l.plan in ('learner', 'presenter', 'creator') and (l.plan_until is null or l.plan_until > now()) then l.plan
+    when coalesce(l.plan, '') = '' and public.burin_setting('plan_default') in ('learner', 'presenter', 'creator') then public.burin_setting('plan_default')
+    else 'free' end
+  from (select 1) one left join public.account_limits l on l.owner = p_owner;
+$$;
+
+-- space by plan; replaces 006's
+create or replace function public.quota_of(p_owner uuid) returns bigint
+language sql stable security definer set search_path = public as $$
+  select case when l.owner is not null and l.quota_bytes is not null then (case when l.quota_bytes < 0 then null else l.quota_bytes end)
+              when public.burin_setting('quota_bytes') ~ '^[0-9]{1,18}$' then
+                greatest(public.burin_setting('quota_bytes')::bigint,
+                  case p.plan when 'learner' then public.burin_num('quota_learner', 0) when 'presenter' then public.burin_num('quota_presenter', 0)
+                    when 'creator' then public.burin_num('quota_creator', 0) else 0 end)
+         end
+  from (select 1) one left join public.account_limits l on l.owner = p_owner cross join (select public.plan_of(p_owner) as plan) p;
+$$;
+
+-- 009's, with a plan given by hand of any paid plan kept (learner too)
+create or replace function public.store_apply(p_owner uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  l public.account_limits%rowtype;
+  life record; sub record; space_b bigint; had boolean;
+  hand boolean; new_plan text; new_until timestamptz; new_src text; new_ref text;
+begin
+  select * into l from public.account_limits where owner = p_owner;
+  had := found;
+  select p.store, p.ref, p.until, s.plan, coalesce(s.bytes, 0) as bytes into life
+    from public.purchases p join public.store_products s on s.product = p.product
+    where p.owner = p_owner and s.kind = 'life' and public.purchase_live(p) order by p.first_at limit 1;
+  select p.store, p.ref, p.until, s.plan into sub
+    from public.purchases p join public.store_products s on s.product = p.product
+    where p.owner = p_owner and s.kind = 'plan' and public.purchase_live(p)
+    order by public.plan_rank(s.plan) desc, p.until desc nulls first limit 1;
+  select coalesce(sum(s.bytes), 0) into space_b
+    from public.purchases p join public.store_products s on s.product = p.product
+    where p.owner = p_owner and s.kind = 'space' and public.purchase_live(p);
+
+  if life.store is not null then
+    -- until is empty when bought for real; a test purchase of the store (sandbox) is given a few days only
+    new_plan := coalesce(life.plan, 'creator'); new_until := life.until; new_src := life.store; new_ref := life.ref;
+  elsif sub.store is not null then
+    new_plan := sub.plan; new_until := sub.until; new_src := sub.store; new_ref := sub.ref;
+  end if;
+
+  -- a plan given by hand that still runs and is at least as good stays
+  hand := had and coalesce(l.plan_source, '') not in ('apple', 'google') and public.plan_rank(l.plan) > 0
+    and (l.plan_until is null or l.plan_until > now());
+  if hand and (new_plan is null or public.plan_rank(l.plan) > public.plan_rank(new_plan)
+      or (public.plan_rank(l.plan) = public.plan_rank(new_plan) and (l.plan_until is null or (new_until is not null and l.plan_until >= new_until)))) then
+    new_plan := null; new_src := null;
+  elsif new_plan is null and had and l.plan_source in ('apple', 'google') and (l.plan_until is null or l.plan_until > now()) then
+    -- what was bought no longer counts (refund, ended): the plan ends now, the row stays (005: ended counts as free)
+    update public.account_limits set plan_until = now() where owner = p_owner;
+  end if;
+
+  if new_src is not null then
+    insert into public.account_limits (owner, plan, plan_until, plan_source, plan_ref)
+    values (p_owner, new_plan, new_until, new_src, new_ref)
+    on conflict (owner) do update set plan = excluded.plan, plan_until = excluded.plan_until,
+      plan_source = excluded.plan_source, plan_ref = excluded.plan_ref;
+  end if;
+
+  -- bytes: bought once gives its own limit, the yearly space adds to it; taken away when nothing gives bytes
+  if life.store is not null and life.bytes > 0 then
+    insert into public.account_limits (owner, quota_bytes, quota_source) values (p_owner, life.bytes + space_b, 'store')
+    on conflict (owner) do update set quota_bytes = excluded.quota_bytes, quota_source = 'store'
+      where public.account_limits.quota_source = 'store' or public.account_limits.quota_bytes is null;
+  else
+    update public.account_limits set quota_bytes = null, quota_source = null where owner = p_owner and quota_source = 'store';
+  end if;
+end $$;
+
+-- create or replace keeps the grants each function had (store_apply: service role only)
+
+-- ======== 012_change.sql ========
+
+-- 012_change.sql: changing plans (owner 2 Dec 2026: every case closed). Builds on 009 and 011. Safe to run again;
+-- adds two columns and replaces functions, deletes nothing.
+--
+-- The stores change a subscription themselves (App Store within its subscription group, Google Play when the app
+-- names the subscription it replaces). What the app needs to say the truth on the plans page:
+--   purchases.renews        false: cancelled, runs to its end; true: renews; empty: not known (bought once)
+--   purchases.next_product  the product it becomes at the next renewal (a lower plan, yearly to monthly)
+-- my_store() gives them, with the plan of that product, the store and whether it is a test purchase.
+-- store_apply: the yearly space paid for after the one-time purchase was refunded is not lost; it adds to the plan.
+
+alter table public.purchases add column if not exists renews boolean;
+alter table public.purchases add column if not exists next_product text;
+comment on column public.purchases.renews is 'false: cancelled, runs to until; true: renews by itself; empty: not known or bought once';
+comment on column public.purchases.next_product is 'the product the subscription becomes at its next renewal (012_change.sql)';
+
+-- 011's, with the yearly space counted without the one-time purchase
+create or replace function public.store_apply(p_owner uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  l public.account_limits%rowtype;
+  life record; sub record; space_b bigint; had boolean;
+  hand boolean; new_plan text; new_until timestamptz; new_src text; new_ref text;
+begin
+  select * into l from public.account_limits where owner = p_owner;
+  had := found;
+  select p.store, p.ref, p.until, s.plan, coalesce(s.bytes, 0) as bytes into life
+    from public.purchases p join public.store_products s on s.product = p.product
+    where p.owner = p_owner and s.kind = 'life' and public.purchase_live(p) order by p.first_at limit 1;
+  select p.store, p.ref, p.until, s.plan into sub
+    from public.purchases p join public.store_products s on s.product = p.product
+    where p.owner = p_owner and s.kind = 'plan' and public.purchase_live(p)
+    order by public.plan_rank(s.plan) desc, p.until desc nulls first limit 1;
+  select coalesce(sum(s.bytes), 0) into space_b
+    from public.purchases p join public.store_products s on s.product = p.product
+    where p.owner = p_owner and s.kind = 'space' and public.purchase_live(p);
+
+  if life.store is not null then
+    -- until is empty when bought for real; a test purchase of the store (sandbox) is given a few days only
+    new_plan := coalesce(life.plan, 'creator'); new_until := life.until; new_src := life.store; new_ref := life.ref;
+  elsif sub.store is not null then
+    new_plan := sub.plan; new_until := sub.until; new_src := sub.store; new_ref := sub.ref;
+  end if;
+
+  -- a plan given by hand that still runs and is at least as good stays
+  hand := had and coalesce(l.plan_source, '') not in ('apple', 'google') and public.plan_rank(l.plan) > 0
+    and (l.plan_until is null or l.plan_until > now());
+  if hand and (new_plan is null or public.plan_rank(l.plan) > public.plan_rank(new_plan)
+      or (public.plan_rank(l.plan) = public.plan_rank(new_plan) and (l.plan_until is null or (new_until is not null and l.plan_until >= new_until)))) then
+    new_plan := null; new_src := null;
+  elsif new_plan is null and had and l.plan_source in ('apple', 'google') and (l.plan_until is null or l.plan_until > now()) then
+    -- what was bought no longer counts (refund, ended): the plan ends now, the row stays (005: ended counts as free)
+    update public.account_limits set plan_until = now() where owner = p_owner;
+  end if;
+
+  if new_src is not null then
+    insert into public.account_limits (owner, plan, plan_until, plan_source, plan_ref)
+    values (p_owner, new_plan, new_until, new_src, new_ref)
+    on conflict (owner) do update set plan = excluded.plan, plan_until = excluded.plan_until,
+      plan_source = excluded.plan_source, plan_ref = excluded.plan_ref;
+  end if;
+
+  -- bytes: bought once gives its own limit, the yearly space adds to it; taken away when nothing gives bytes.
+  -- The yearly space still paid for after the one-time purchase was refunded adds to the space of the plan now
+  -- (012: it was charged and gave nothing)
+  if life.store is not null and life.bytes > 0 then
+    insert into public.account_limits (owner, quota_bytes, quota_source) values (p_owner, life.bytes + space_b, 'store')
+    on conflict (owner) do update set quota_bytes = excluded.quota_bytes, quota_source = 'store'
+      where public.account_limits.quota_source = 'store' or public.account_limits.quota_bytes is null;
+  elsif space_b > 0 and public.burin_setting('quota_bytes') ~ '^[0-9]{1,18}$' then
+    insert into public.account_limits (owner, quota_bytes, quota_source)
+    values (p_owner, greatest(public.burin_num('quota_bytes', 0), public.burin_num('quota_' || public.plan_of(p_owner), 0)) + space_b, 'store')
+    on conflict (owner) do update set quota_bytes = excluded.quota_bytes, quota_source = 'store'
+      where public.account_limits.quota_source = 'store' or public.account_limits.quota_bytes is null;
+  else
+    update public.account_limits set quota_bytes = null, quota_source = null where owner = p_owner and quota_source = 'store';
+  end if;
+end $$;
+
+
+-- 009's, with renews and next
+create or replace function public.store_record(p jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  v_store text := p ->> 'store'; v_ref text := p ->> 'ref'; v_owner uuid; v_prod text := p ->> 'product';
+  cur public.purchases%rowtype; v_state text := coalesce(nullif(p ->> 'state', ''), 'active'); old_owner uuid;
+begin
+  if v_store not in ('apple', 'google') or coalesce(v_ref, '') = '' then return jsonb_build_object('error', 'bad'); end if;
+  if not exists (select 1 from public.store_products where product = v_prod) then return jsonb_build_object('error', 'product'); end if;
+  select * into cur from public.purchases where store = v_store and ref = v_ref;
+  v_owner := coalesce(cur.owner, nullif(p ->> 'owner', '')::uuid);
+  if v_owner is null then return jsonb_build_object('error', 'owner'); end if;
+  if cur.owner is not null and nullif(p ->> 'owner', '') is not null and (p ->> 'owner')::uuid <> cur.owner then
+    return jsonb_build_object('error', 'owned');
+  end if;
+  insert into public.purchases (store, ref, owner, product, until, state, trial, env, renews, next_product)
+  values (v_store, v_ref, v_owner, v_prod, nullif(p ->> 'until', '')::timestamptz, v_state,
+    coalesce((p ->> 'trial')::boolean, false), coalesce(p ->> 'env', ''),
+    case p ->> 'renews' when 'true' then true when 'false' then false end, left(nullif(p ->> 'next', ''), 200))
+  on conflict (store, ref) do update set product = excluded.product, until = excluded.until, state = excluded.state,
+    trial = excluded.trial, env = excluded.env, renews = excluded.renews, next_product = excluded.next_product, updated_at = now();
+  -- Google: an upgrade or a renewal after a lapse gives a new token that names the old one
+  if coalesce(p ->> 'replaces', '') <> '' then
+    update public.purchases set state = 'replaced', updated_at = now()
+      where store = v_store and ref = p ->> 'replaces' and owner = v_owner returning owner into old_owner;
+  end if;
+  perform public.store_apply(v_owner);
+  return jsonb_build_object('ok', true, 'owner', v_owner);
+end $$;
+
+
+-- the purchases of the signed-in account with what the plans page needs (my_purchases of 009 stays as it was, so
+-- setup.sql runs again over it)
+create or replace function public.my_store()
+returns table (store text, product text, kind text, plan text, until timestamptz, state text, trial boolean, live boolean,
+  renews boolean, next_product text, next_plan text, env text)
+language sql stable security definer set search_path = public as $$
+  select p.store, p.product, s.kind, s.plan, p.until, p.state, p.trial, public.purchase_live(p),
+    p.renews, p.next_product, n.plan, p.env
+  from public.purchases p left join public.store_products s on s.product = p.product
+    left join public.store_products n on n.product = p.next_product
+  where p.owner = auth.uid() order by p.first_at;
+$$;
+revoke all on function public.my_store() from public, anon, authenticated;
+grant execute on function public.my_store() to authenticated;
+-- create or replace keeps the grants of store_record and store_apply (service role only)
+
+-- ======== 013_pages.sql ========
+
+-- 013_pages.sql: pages in a notebook of the free plan (owner 2 Dec 2026: 300 pages a notebook, PDF pages counted).
+-- Builds on 006 (plan_limit) and 010. Safe to run again; adds a setting and a trigger, deletes nothing.
+--
+--   pages_free   pages in one notebook of its own of a free account; empty: no limit (central cloud: 300).
+--                pages_learner, pages_presenter, pages_creator work the same (empty: no limit)
+-- A notebook (docs notebooks/<id>, its page list data.pages) may not grow past the limit of the plan of its owner.
+-- One that is there keeps every page and can be changed, reordered or made shorter; only growing past it is refused.
+-- A teacher's notebook received in a class or a lecture (data.from class-... or lecture-...) is not counted.
+
+insert into public.burin_settings (key, value, note) values
+  ('pages_free', null, 'pages in one notebook of its own of a free account, PDF pages too; empty: no limit (central cloud: 300). pages_learner, pages_presenter and pages_creator work the same')
+on conflict (key) do nothing;
+
+create or replace function public.pages_gate() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare lim bigint; n int; o int := 0;
+begin
+  if new.path !~ '^notebooks/[^/]+$' or coalesce(new.data ->> 'from', '') ~ '^(class|lecture)-' then return new; end if;
+  if jsonb_typeof(new.data -> 'pages') is distinct from 'array' then return new; end if;
+  n := jsonb_array_length(new.data -> 'pages');
+  -- what it had: the row as it was (an upsert fires the insert trigger first, with the row still there)
+  if tg_op = 'UPDATE' then
+    if jsonb_typeof(old.data -> 'pages') = 'array' then o := jsonb_array_length(old.data -> 'pages'); end if;
+  else
+    select coalesce(case when jsonb_typeof(d.data -> 'pages') = 'array' then jsonb_array_length(d.data -> 'pages') end, 0) into o
+      from public.docs d where d.owner = new.owner and d.path = new.path;
+    o := coalesce(o, 0);
+  end if;
+  if n <= o then return new; end if;
+  lim := public.plan_limit(new.owner, 'pages');
+  if lim is not null and n > lim then
+    raise exception 'BURIN_PLAN: this plan keeps % pages in a notebook', lim using errcode = 'P0001', hint = 'pages';
+  end if;
+  return new;
+end $$;
+drop trigger if exists burin_pages on public.docs;
+create trigger burin_pages before insert or update on public.docs for each row execute function public.pages_gate();
+
+revoke all on function public.pages_gate() from public, anon, authenticated;
+
+-- ======== 014_ai.sql ========
+
+-- 014_ai.sql: AI of BURIN, light and never at a loss (owner 2 Dec 2026). Builds on 009 and 011. Safe to run again.
+--
+-- The plans stay without AI. "AI เสริม" is a subscription of its own (its own subscription group in the stores, like the
+-- yearly space), with any plan, the free one too: products ai.month (39 baht) and ai.year (390 baht), kind 'ai'.
+-- The server function "ai" (supabase/functions/ai) calls the AI for the person and counts what it really cost, from
+-- the tokens the provider reports, never the number of calls, so a dearer model only means fewer calls:
+--   with AI เสริม   up to ai_budget satang a month (1100 = 11 baht, about 35% of what the store pays us for it)
+--   without         ai_free_month calls a month (10, owner 2 Dec 2026), only an account whose e-mail is confirmed, and all the free calls
+--                   of everyone together cost no more than ai_free_pool satang a month (100000 = 1,000 baht); past it
+--                   the free AI waits for next month (AI เสริม is not touched)
+-- The price of the model is set here (ai_price_in, ai_price_out: satang per million tokens) so the owner changes it
+-- with the model, without a new release. A person's own key and the AI of the device never come here.
+-- The model suited to each task for AI เสริม (owner 3 Dec 2026): the free calls use the cheap model (secret AI_MODEL);
+-- with AI เสริม the function may use another model per task (secrets AI_MODEL_READ, AI_MODEL_GEN, AI_MODEL_DRAW or
+-- AI_MODEL_PAID). Such a model is used only when its price is in ai_prices ({"model id": [in, out], ...} in satang per
+-- million tokens), so every call is counted at the price of the model that answered; no price: the cheap model.
+
+alter table public.store_products drop constraint if exists store_products_kind_check;
+alter table public.store_products add constraint store_products_kind_check check (kind in ('plan', 'life', 'space', 'ai'));
+insert into public.store_products (product, kind, plan, bytes, note) values
+  ('com.burinwebapp.burin.ai.month', 'ai', null, null, 'AI เสริม รายเดือน 39 บาท'),
+  ('com.burinwebapp.burin.ai.year', 'ai', null, null, 'AI เสริม รายปี 390 บาท')
+on conflict (product) do nothing;
+
+insert into public.burin_settings (key, value, note) values
+  ('ai_budget', '1100', 'AI of BURIN for one account with AI เสริม, in satang a month (1100 = 11 baht); empty: no AI of BURIN'),
+  ('ai_free_month', '10', 'calls of AI of BURIN a month for an account without AI เสริม (confirmed e-mail only); empty or 0: none'),
+  ('ai_free_pool', '100000', 'what the free calls of everyone may cost together in a month, in satang (100000 = 1,000 baht); empty: no free AI'),
+  ('ai_price_in', null, 'price of the model in satang per million input tokens (set with the model; empty: AI of BURIN is off)'),
+  ('ai_price_out', null, 'price of the model in satang per million output tokens'),
+  ('ai_prices', null, 'prices of the models for AI เสริม per task, JSON {"model id": [in, out]} in satang per million tokens; a model not here is not used')
+on conflict (key) do nothing;
+
+create table if not exists public.ai_calls (
+  id bigserial primary key,
+  owner uuid not null references auth.users (id) on delete cascade,
+  at timestamptz not null default now(),
+  paid boolean not null default false,
+  tok_in integer not null default 0 check (tok_in >= 0),
+  tok_out integer not null default 0 check (tok_out >= 0),
+  cost numeric(12, 4) not null default 0 check (cost >= 0) -- satang
+);
+comment on table public.ai_calls is 'each call of AI of BURIN (014_ai.sql): who, when, with AI เสริม or free, tokens and what it cost in satang; no text';
+alter table public.ai_calls add column if not exists model text;
+create index if not exists ai_calls_owner_at on public.ai_calls (owner, at);
+create index if not exists ai_calls_free_at on public.ai_calls (at) where not paid;
+alter table public.ai_calls enable row level security;
+revoke all on public.ai_calls from anon, authenticated;
+
+-- AI เสริม that runs now
+create or replace function public.ai_paid(p_owner uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.purchases p join public.store_products s on s.product = p.product
+    where p.owner = p_owner and s.kind = 'ai' and public.purchase_live(p));
+$$;
+
+-- what an account may still use now: { ok, paid, left (satang, with AI เสริม), used, free (free calls this month), pool (free
+-- satang left for everyone), price_in, price_out, why }
+create or replace function public.ai_state(p_owner uuid) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare
+  is_paid boolean := public.ai_paid(p_owner);
+  pin numeric := nullif(public.burin_setting('ai_price_in'), '')::numeric;
+  pout numeric := nullif(public.burin_setting('ai_price_out'), '')::numeric;
+  budget numeric := public.burin_num('ai_budget', 0);
+  free_n bigint := public.burin_num('ai_free_month', 0);
+  pool numeric := public.burin_num('ai_free_pool', 0);
+  month0 timestamptz := date_trunc('month', now());
+  used numeric; mine bigint; pool_used numeric; confirmed boolean;
+begin
+  if pin is null or pout is null then return jsonb_build_object('ok', false, 'why', 'off', 'paid', is_paid); end if;
+  if is_paid then
+    select coalesce(sum(c.cost), 0) into used from public.ai_calls c where c.owner = p_owner and c.paid and c.at >= month0;
+    return jsonb_build_object('ok', used < budget, 'why', case when used < budget then null else 'budget' end, 'paid', true,
+      'left', greatest(0, budget - used), 'budget', budget, 'price_in', pin, 'price_out', pout);
+  end if;
+  select u.email_confirmed_at is not null into confirmed from auth.users u where u.id = p_owner;
+  select count(*) into mine from public.ai_calls c where c.owner = p_owner and not c.paid and c.at >= month0;
+  select coalesce(sum(c.cost), 0) into pool_used from public.ai_calls c where not c.paid and c.at >= month0;
+  return jsonb_build_object(
+    'ok', coalesce(confirmed, false) and mine < free_n and pool_used < pool,
+    'why', case when not coalesce(confirmed, false) then 'confirm' when mine >= free_n then 'month' when pool_used >= pool then 'pool' end,
+    'paid', false, 'used', mine, 'free', free_n, 'price_in', pin, 'price_out', pout);
+end $$;
+
+-- the price of a model of ai_prices as [in, out]; null when it has none (or the setting is not valid JSON)
+create or replace function public.ai_price(p_model text) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare j jsonb; v jsonb;
+begin
+  if p_model is null or p_model = '' then return null; end if;
+  begin j := nullif(public.burin_setting('ai_prices'), '')::jsonb; exception when others then return null; end;
+  v := j -> p_model;
+  if v is null or jsonb_typeof(v) <> 'array' or jsonb_array_length(v) < 2
+    or jsonb_typeof(v -> 0) <> 'number' or jsonb_typeof(v -> 1) <> 'number' or (v ->> 0)::numeric < 0 or (v ->> 1)::numeric < 0 then return null; end if;
+  return jsonb_build_array(v -> 0, v -> 1);
+end $$;
+
+-- one call done: its tokens and what it cost (the server function, after the provider answered), at the price of the
+-- model that answered (ai_prices), else the price of the cheap model
+drop function if exists public.ai_record(uuid, boolean, integer, integer);
+create or replace function public.ai_record(p_owner uuid, p_paid boolean, p_in integer, p_out integer, p_model text default null) returns numeric
+language plpgsql security definer set search_path = public as $$
+declare c numeric; pr jsonb := public.ai_price(p_model); pin numeric; pout numeric;
+begin
+  pin := coalesce((pr ->> 0)::numeric, nullif(public.burin_setting('ai_price_in'), '')::numeric, 0);
+  pout := coalesce((pr ->> 1)::numeric, nullif(public.burin_setting('ai_price_out'), '')::numeric, 0);
+  c := round((greatest(p_in, 0) * pin + greatest(p_out, 0) * pout) / 1000000.0, 4);
+  insert into public.ai_calls (owner, paid, tok_in, tok_out, cost, model) values (p_owner, p_paid, greatest(p_in, 0), greatest(p_out, 0), c, nullif(left(coalesce(p_model, ''), 120), ''));
+  return c;
+end $$;
+
+-- for the app: what this account has of AI of BURIN (no prices, no pool)
+create or replace function public.my_ai() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare s jsonb;
+begin
+  if auth.uid() is null then return null; end if;
+  s := public.ai_state(auth.uid());
+  return jsonb_build_object('ok', s -> 'ok', 'why', s -> 'why', 'paid', s -> 'paid', 'used', s -> 'used', 'free', s -> 'free',
+    'left', case when (s ->> 'budget') is not null and (s ->> 'budget')::numeric > 0 then round(100 * (s ->> 'left')::numeric / (s ->> 'budget')::numeric) end);
+end $$;
+
+revoke all on function public.ai_paid(uuid), public.ai_state(uuid), public.ai_price(text), public.ai_record(uuid, boolean, integer, integer, text), public.my_ai()
+  from public, anon, authenticated;
+grant execute on function public.ai_state(uuid), public.ai_price(text), public.ai_record(uuid, boolean, integer, integer, text) to service_role;
+grant execute on function public.my_ai() to authenticated;
+
+-- ======== 015_ai_tiers.sql ========
+
+-- 015_ai_tiers.sql: AI เสริม in two tiers (owner 3 Dec 2026). Builds on 014. Safe to run again.
+--
+-- The strong model (secret AI_MODEL_INK or AI_MODEL_DRAW of the server function, priced in ai_prices) is used only for
+-- the tasks where the cheap model is not good enough: reading handwriting, equations, chemical equations and handwritten
+-- tables (task 'ink') and drawing (task 'draw'), and only while the strong calls of this month cost less than
+-- ai_budget_strong satang (1200 = 12 baht). After that every task uses the cheap model until ai_budget (1800 = 18 baht,
+-- about 58% of what the stores pay us for the monthly AI เสริม) is used. Free calls are not touched.
+
+insert into public.burin_settings (key, value, note) values
+  ('ai_budget_strong', '1200', 'part of ai_budget an account with AI เสริม may spend on the strong model a month, in satang (1200 = 12 baht); empty or 0: never the strong model')
+on conflict (key) do nothing;
+-- the budget of 014 as it came (11 baht) becomes 18 baht; a budget the owner set is kept
+update public.burin_settings set value = '1800', note = 'AI of BURIN for one account with AI เสริม, in satang a month (1800 = 18 baht, strong model included); empty: no AI of BURIN'
+  where key = 'ai_budget' and value = '1100';
+
+alter table public.ai_calls add column if not exists strong boolean not null default false;
+
+-- what an account may still use now, as in 014, and for AI เสริม also strong (the strong model may be used now) and
+-- strong_left (satang of the strong tier left, never more than what is left of the whole budget)
+create or replace function public.ai_state(p_owner uuid) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare
+  is_paid boolean := public.ai_paid(p_owner);
+  pin numeric := nullif(public.burin_setting('ai_price_in'), '')::numeric;
+  pout numeric := nullif(public.burin_setting('ai_price_out'), '')::numeric;
+  budget numeric := public.burin_num('ai_budget', 0);
+  bstrong numeric := least(public.burin_num('ai_budget_strong', 0), public.burin_num('ai_budget', 0));
+  free_n bigint := public.burin_num('ai_free_month', 0);
+  pool numeric := public.burin_num('ai_free_pool', 0);
+  month0 timestamptz := date_trunc('month', now());
+  used numeric; sused numeric; sleft numeric; mine bigint; pool_used numeric; confirmed boolean;
+begin
+  if pin is null or pout is null then return jsonb_build_object('ok', false, 'why', 'off', 'paid', is_paid); end if;
+  if is_paid then
+    select coalesce(sum(c.cost), 0), coalesce(sum(c.cost) filter (where c.strong), 0) into used, sused
+      from public.ai_calls c where c.owner = p_owner and c.paid and c.at >= month0;
+    sleft := greatest(0, least(bstrong - sused, budget - used));
+    return jsonb_build_object('ok', used < budget, 'why', case when used < budget then null else 'budget' end, 'paid', true,
+      'left', greatest(0, budget - used), 'budget', budget, 'strong', sleft > 0, 'strong_left', sleft, 'strong_budget', bstrong,
+      'price_in', pin, 'price_out', pout);
+  end if;
+  select u.email_confirmed_at is not null into confirmed from auth.users u where u.id = p_owner;
+  select count(*) into mine from public.ai_calls c where c.owner = p_owner and not c.paid and c.at >= month0;
+  select coalesce(sum(c.cost), 0) into pool_used from public.ai_calls c where not c.paid and c.at >= month0;
+  return jsonb_build_object(
+    'ok', coalesce(confirmed, false) and mine < free_n and pool_used < pool,
+    'why', case when not coalesce(confirmed, false) then 'confirm' when mine >= free_n then 'month' when pool_used >= pool then 'pool' end,
+    'paid', false, 'strong', false, 'used', mine, 'free', free_n, 'price_in', pin, 'price_out', pout);
+end $$;
+
+-- one call done, as in 014, and whether the strong tier answered it
+drop function if exists public.ai_record(uuid, boolean, integer, integer, text);
+create or replace function public.ai_record(p_owner uuid, p_paid boolean, p_in integer, p_out integer, p_model text default null, p_strong boolean default false) returns numeric
+language plpgsql security definer set search_path = public as $$
+declare c numeric; pr jsonb := public.ai_price(p_model); pin numeric; pout numeric;
+begin
+  pin := coalesce((pr ->> 0)::numeric, nullif(public.burin_setting('ai_price_in'), '')::numeric, 0);
+  pout := coalesce((pr ->> 1)::numeric, nullif(public.burin_setting('ai_price_out'), '')::numeric, 0);
+  c := round((greatest(p_in, 0) * pin + greatest(p_out, 0) * pout) / 1000000.0, 4);
+  insert into public.ai_calls (owner, paid, tok_in, tok_out, cost, model, strong)
+    values (p_owner, p_paid, greatest(p_in, 0), greatest(p_out, 0), c, nullif(left(coalesce(p_model, ''), 120), ''), coalesce(p_strong, false) and p_paid);
+  return c;
+end $$;
+
+-- for the app, as in 014, and for AI เสริม also strong and strong_left (percent of the strong tier left)
+create or replace function public.my_ai() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare s jsonb;
+begin
+  if auth.uid() is null then return null; end if;
+  s := public.ai_state(auth.uid());
+  return jsonb_build_object('ok', s -> 'ok', 'why', s -> 'why', 'paid', s -> 'paid', 'used', s -> 'used', 'free', s -> 'free',
+    'left', case when (s ->> 'budget') is not null and (s ->> 'budget')::numeric > 0 then round(100 * (s ->> 'left')::numeric / (s ->> 'budget')::numeric) end,
+    'strong', s -> 'strong',
+    'strong_left', case when (s ->> 'strong_budget') is not null and (s ->> 'strong_budget')::numeric > 0 then round(100 * (s ->> 'strong_left')::numeric / (s ->> 'strong_budget')::numeric) end);
+end $$;
+
+revoke all on function public.ai_state(uuid), public.ai_record(uuid, boolean, integer, integer, text, boolean), public.my_ai()
+  from public, anon, authenticated;
+grant execute on function public.ai_state(uuid), public.ai_record(uuid, boolean, integer, integer, text, boolean) to service_role;
+grant execute on function public.my_ai() to authenticated;
 
 commit;
