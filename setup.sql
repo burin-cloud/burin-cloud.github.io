@@ -681,6 +681,8 @@ grant execute on function public.hw_get(text), public.hw_class(text), public.hw_
 
 -- ======== 005_plans.sql ========
 
+-- Do not run this file alone on a database that already ran sql/setup.sql: later files replace plan_of and the plan check
+-- (011 adds the learner plan) and this file would undo them. Run the whole sql/setup.sql again instead.
 -- 005_plans.sql: the plan of each account and when it ends (task 4.1)
 -- Builds on 002_central.sql (account_limits). Safe to run again; adds columns and functions, never drops or deletes.
 --
