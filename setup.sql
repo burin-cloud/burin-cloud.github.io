@@ -1,6 +1,6 @@
 -- BURIN : ตั้งค่าฐานข้อมูล Supabase
 -- วางทั้งไฟล์นี้ใน SQL Editor ของโปรเจกต์ แล้วกด Run รันซ้ำได้ไม่เสียหาย และไม่ลบข้อมูลที่มีอยู่
--- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
+-- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
 -- ทุกส่วนรันในคราวเดียว ถ้าส่วนใดไม่สำเร็จ ฐานข้อมูลจะกลับเป็นเหมือนก่อนรัน
 
 begin;
@@ -2271,5 +2271,454 @@ grant execute on function public.owner_ok(), public.owner_summary(), public.owne
   public.owner_report_more(text, uuid, text), public.owner_report_done(text, uuid, boolean), public.owner_errors(integer),
   public.owner_usage() to authenticated;
 grant execute on function public.owner_mail_next() to service_role;
+
+-- ======== 017_money.sql ========
+
+-- 017_money.sql: income, costs and profit on the owner's page, and a summary e-mail every morning (task 4.5 session 2,
+-- owner 9 Dec 2026). Builds on 009, 011, 012, 014, 016. Safe to run again. Deletes nothing.
+--
+-- Income is an estimate made from what the stores told the server function "store" (public.purchases): the price of
+-- each product (store_products.price, satang, the price people pay in the store) at each date a subscription renews,
+-- from the day it was bought (after its free trial, store_products.trial_days) up to the day it ends, or once for a
+-- product bought once. Then the 7% VAT the stores pay to Thailand (owner_vat) and the store's share (owner_store_cut,
+-- 15: the Small Business Program of Apple and the subscription rate of Google) come off. Sandbox purchases (TestFlight,
+-- App Review, testers), purchases waiting for payment and refunded ones count nothing. The real money after the stores
+-- is session 3 (the stores' sales reports).
+-- Costs: what AI of BURIN cost (ai_calls) and the fixed costs the owner types on the page (owner_costs: Supabase, the
+-- domain, the developer memberships...), in baht or dollars (owner_usd_thb, satang for a dollar).
+-- Everything is read through owner_* functions that answer only an account in public.owners (016).
+
+alter table public.store_products add column if not exists price integer;       -- satang, the price in the store (Thailand)
+alter table public.store_products add column if not exists months integer;      -- a subscription renews every n months; empty: bought once
+alter table public.store_products add column if not exists trial_days integer;  -- free days before the first payment
+comment on column public.store_products.price is 'price in the store in satang, VAT included (017_money.sql); empty: not counted as income';
+update public.store_products s set price = v.price, months = v.months, trial_days = v.trial
+from (values
+  ('com.burinwebapp.burin.presenter.month', 9900, 1, null),
+  ('com.burinwebapp.burin.presenter.year', 89000, 12, null),
+  ('com.burinwebapp.burin.creator.month', 19900, 1, 30),
+  ('com.burinwebapp.burin.creator.year', 179000, 12, 30),
+  ('com.burinwebapp.burin.lifetime', 299000, null, null),
+  ('com.burinwebapp.burin.space20.year', 49000, 12, null),
+  ('com.burinwebapp.burin.learner.month', 4900, 1, null),
+  ('com.burinwebapp.burin.learner.year', 49000, 12, null),
+  ('com.burinwebapp.burin.ai.month', 3900, 1, null),
+  ('com.burinwebapp.burin.ai.year', 39000, 12, null)
+) as v(product, price, months, trial)
+where s.product = v.product and s.price is null;
+
+insert into public.burin_settings (key, value, note) values
+  ('owner_store_cut', '15', 'share the stores keep, in percent, for the income estimate of admin.html (017_money.sql)'),
+  ('owner_vat', '7', 'VAT the stores pay out of the price, in percent (017_money.sql)'),
+  ('owner_usd_thb', '3400', 'satang for one US dollar, for fixed costs in dollars on admin.html (017_money.sql)')
+on conflict (key) do nothing;
+
+-- the fixed costs the owner types on admin.html
+create table if not exists public.owner_costs (
+  id uuid primary key default gen_random_uuid(),
+  name text not null check (char_length(name) between 1 and 80),
+  amount numeric(12, 2) not null check (amount >= 0 and amount < 10000000),
+  cur text not null default 'THB' check (cur in ('THB', 'USD')),
+  every text not null default 'month' check (every in ('month', 'year', 'once')),
+  since date not null default ((now() at time zone 'Asia/Bangkok')::date),
+  until date,
+  created_at timestamptz not null default now()
+);
+comment on table public.owner_costs is 'fixed costs of BURIN the owner types on admin.html (017_money.sql): every month, every year (a twelfth a month) or once';
+alter table public.owner_costs enable row level security;
+revoke all on public.owner_costs from anon, authenticated;
+
+-- mornings the summary e-mail went (the schedule may call twice; one e-mail a day)
+create table if not exists public.owner_daily_sent (
+  day date primary key,
+  at timestamptz not null default now()
+);
+alter table public.owner_daily_sent enable row level security;
+revoke all on public.owner_daily_sent from anon, authenticated;
+
+create or replace function public.owner_rate(p_key text, p_default numeric) returns numeric
+language sql stable security definer set search_path = public as $$
+  select coalesce(case when public.burin_setting(p_key) ~ '^[0-9]{1,9}(\.[0-9]{1,4})?$' then public.burin_setting(p_key)::numeric end, p_default);
+$$;
+
+-- what one satang of price leaves after VAT and the store's share
+create or replace function public.owner_keep() returns numeric
+language sql stable security definer set search_path = public as $$
+  select (100.0 / (100 + public.owner_rate('owner_vat', 7))) * ((100 - least(100, public.owner_rate('owner_store_cut', 15))) / 100.0);
+$$;
+
+-- every payment the purchases imply up to now (an estimate, see the top of this file)
+create or replace function public.owner_charges()
+returns table (product text, kind text, plan text, months integer, price integer, at timestamptz, owner uuid)
+language sql stable security definer set search_path = public as $$
+  with p as (
+    select pu.owner, pu.product, s.kind, s.plan, s.months, s.price,
+      pu.first_at + make_interval(days => coalesce(s.trial_days, 0)) as anchor,
+      least(coalesce(pu.until, 'infinity'::timestamptz), now(),
+        case when pu.state = 'replaced' then pu.updated_at else 'infinity'::timestamptz end) as stop
+    from public.purchases pu join public.store_products s on s.product = pu.product
+    where pu.env <> 'sandbox' and pu.state not in ('revoked', 'pending') and s.price is not null
+  )
+  select p.product, p.kind, p.plan, p.months, p.price, p.anchor + make_interval(months => g * coalesce(p.months, 0)), p.owner
+  from p cross join lateral generate_series(0, case when coalesce(p.months, 0) <= 0 then 0
+      else greatest(0, ceil(extract(epoch from (p.stop - p.anchor)) / 86400.0 / 28 / p.months)::int) end) g
+  where p.anchor + make_interval(months => g * coalesce(p.months, 0)) < p.stop;
+$$;
+
+-- the fixed costs of one month in baht (a month that starts at p_m0, Thai time)
+create or replace function public.owner_fixed(p_m0 timestamptz) returns numeric
+language sql stable security definer set search_path = public as $$
+  with m as (select (p_m0 at time zone 'Asia/Bangkok')::date as d0, ((p_m0 at time zone 'Asia/Bangkok') + interval '1 month')::date as d1)
+  select coalesce(sum(case c.every when 'month' then c.amount when 'year' then c.amount / 12
+      else case when c.since >= m.d0 and c.since < m.d1 then c.amount else 0 end end
+    * case when c.cur = 'USD' then public.owner_rate('owner_usd_thb', 3400) / 100 else 1 end), 0)
+  from public.owner_costs c, m
+  where c.since < m.d1 and (c.until is null or c.until >= m.d0);
+$$;
+
+-- income, costs and profit of the last p_months months (this month last), and what is going on now. No gate here:
+-- owner_money() and owner_daily() call it.
+create or replace function public.owner_money_of(p_months integer) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare
+  m0 timestamptz := public.owner_month0(); n integer := greatest(1, least(coalesce(p_months, 12), 36));
+  k numeric := public.owner_keep(); r jsonb;
+begin
+  with ch as (select * from public.owner_charges()),
+  ms as (
+    select (lm at time zone 'Asia/Bangkok') as a, ((lm + interval '1 month') at time zone 'Asia/Bangkok') as b, to_char(lm, 'YYYY-MM') as m
+    from generate_series((m0 at time zone 'Asia/Bangkok') - make_interval(months => n - 1), (m0 at time zone 'Asia/Bangkok'), interval '1 month') lm
+  ),
+  rows as (
+    select ms.m, ms.a,
+      round(coalesce((select sum(c.price) from ch c where c.at >= ms.a and c.at < ms.b), 0) / 100.0, 2) as gross,
+      round(coalesce((select sum(c.price) from ch c where c.at >= ms.a and c.at < ms.b), 0) * k / 100.0, 2) as net,
+      (select count(*) from ch c where c.at >= ms.a and c.at < ms.b) as sales,
+      round(coalesce((select sum(x.cost) from public.ai_calls x where x.at >= ms.a and x.at < ms.b), 0) / 100.0, 2) as ai,
+      round(public.owner_fixed(ms.a), 2) as fixed
+    from ms
+  ),
+  live as (
+    select pu.*, s.kind, s.plan, s.months, s.price from public.purchases pu join public.store_products s on s.product = pu.product
+    where pu.env <> 'sandbox' and public.purchase_live(pu)
+  )
+  select jsonb_build_object(
+    'months', (select jsonb_agg(jsonb_build_object('m', x.m, 'gross', x.gross, 'net', x.net, 'sales', x.sales, 'ai', x.ai,
+        'fixed', x.fixed, 'profit', x.net - x.ai - x.fixed) order by x.a) from rows x),
+    'subs', coalesce((select jsonb_agg(t order by t.kind, t.plan, t.months) from (
+        select l.kind, l.plan, l.months, count(*) as n, count(*) filter (where l.trial) as trials,
+          count(*) filter (where l.renews is false) as ending, count(*) filter (where l.state = 'grace') as grace
+        from live l where l.months is not null group by l.kind, l.plan, l.months) t), '[]'::jsonb),
+    'mrr', round(coalesce((select sum(l.price::numeric / l.months) from live l where l.months is not null and not l.trial and l.price is not null), 0) * k / 100.0, 2),
+    'payers', (select count(distinct l.owner) from live l where not l.trial),
+    'life', (select count(*) from public.purchases pu join public.store_products s on s.product = pu.product
+        where s.kind = 'life' and pu.env <> 'sandbox' and pu.state not in ('revoked', 'pending')),
+    'life_max', public.burin_num('life_max', 0),
+    'new_month', (select count(*) from public.purchases pu where pu.env <> 'sandbox' and pu.first_at >= m0),
+    'trials_month', (select count(*) from public.purchases pu where pu.env <> 'sandbox' and pu.first_at >= m0 and pu.trial),
+    'cancel_month', (select count(*) from public.purchases pu where pu.env <> 'sandbox' and pu.renews is false and pu.updated_at >= m0),
+    'ended_month', (select count(*) from public.purchases pu where pu.env <> 'sandbox' and pu.state = 'expired' and pu.until >= m0 and pu.until < now()),
+    'refunds_month', (select count(*) from public.purchases pu where pu.env <> 'sandbox' and pu.state = 'revoked' and pu.updated_at >= m0),
+    'refunds_baht', round(coalesce((select sum(s.price) from public.purchases pu join public.store_products s on s.product = pu.product
+        where pu.env <> 'sandbox' and pu.state = 'revoked' and pu.updated_at >= m0), 0) / 100.0, 2),
+    'pending', (select count(*) from public.purchases pu where pu.env <> 'sandbox' and pu.state = 'pending'),
+    'sandbox', (select count(*) from public.purchases pu where pu.env = 'sandbox'),
+    'ai_paid', round(coalesce((select sum(x.cost) from public.ai_calls x where x.at >= m0 and x.paid), 0) / 100.0, 2),
+    'ai_free', round(coalesce((select sum(x.cost) from public.ai_calls x where x.at >= m0 and not x.paid), 0) / 100.0, 2),
+    'ai_calls', (select count(*) from public.ai_calls x where x.at >= m0),
+    'ai_pool', round(public.burin_num('ai_free_pool', 0) / 100.0, 2),
+    'costs', coalesce((select jsonb_agg(jsonb_build_object('id', c.id, 'name', c.name, 'amount', c.amount, 'cur', c.cur, 'every', c.every,
+        'since', c.since, 'until', c.until) order by c.since, c.name) from public.owner_costs c), '[]'::jsonb),
+    'cut', public.owner_rate('owner_store_cut', 15), 'vat', public.owner_rate('owner_vat', 7),
+    'usd', public.owner_rate('owner_usd_thb', 3400) / 100,
+    'server_now', now()) into r;
+  return r;
+end $$;
+
+create or replace function public.owner_money(p_months integer) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  perform public.owner_gate();
+  return public.owner_money_of(p_months);
+end $$;
+
+-- add or change a fixed cost: { id (empty: new), name, amount, cur, every, since, until }; answers its id
+create or replace function public.owner_cost_save(p jsonb) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare v_id uuid := nullif(p ->> 'id', '')::uuid; v_name text := btrim(coalesce(p ->> 'name', ''));
+begin
+  perform public.owner_gate();
+  if v_name = '' then raise exception 'BURIN_COST' using errcode = '22023', hint = 'name'; end if;
+  if v_id is null then
+    insert into public.owner_costs (name, amount, cur, every, since, until)
+    values (left(v_name, 80), (p ->> 'amount')::numeric, coalesce(nullif(p ->> 'cur', ''), 'THB'), coalesce(nullif(p ->> 'every', ''), 'month'),
+      coalesce(nullif(p ->> 'since', '')::date, (now() at time zone 'Asia/Bangkok')::date), nullif(p ->> 'until', '')::date)
+    returning id into v_id;
+  else
+    update public.owner_costs set name = left(v_name, 80), amount = (p ->> 'amount')::numeric, cur = coalesce(nullif(p ->> 'cur', ''), 'THB'),
+      every = coalesce(nullif(p ->> 'every', ''), 'month'), since = coalesce(nullif(p ->> 'since', '')::date, since), until = nullif(p ->> 'until', '')::date
+    where id = v_id;
+    if not found then raise exception 'BURIN_COST' using errcode = '22023', hint = 'id'; end if;
+  end if;
+  return v_id;
+end $$;
+
+create or replace function public.owner_cost_del(p_id uuid) returns boolean
+language plpgsql security definer set search_path = public as $$
+begin
+  perform public.owner_gate();
+  delete from public.owner_costs where id = p_id;
+  return found;
+end $$;
+
+-- 016's, with the income of this month (after VAT and the store's share, baht)
+create or replace function public.owner_summary() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare d0 timestamptz := public.owner_day0(); m0 timestamptz := public.owner_month0(); r jsonb;
+begin
+  perform public.owner_gate();
+  select jsonb_build_object(
+    'open', (select count(*) from public.owner_inbox(30) i where i.done_at is null),
+    'late', (select count(*) from public.owner_inbox(30) i where i.done_at is null and i.at < now() - interval '24 hours'),
+    'users_today', (select count(*) from (
+        select d.owner as u from public.docs d where d.updated_at >= d0
+        union select s.user_id from auth.sessions s
+          where greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at')) >= d0) x),
+    'accounts', (select count(*) from auth.users),
+    'new_today', (select count(*) from auth.users u where u.created_at >= d0),
+    'ai_month', (select coalesce(sum(c.cost), 0) from public.ai_calls c where c.at >= m0),
+    'ai_calls_month', (select count(*) from public.ai_calls c where c.at >= m0),
+    'revenue_month', round(coalesce((select sum(c.price) from public.owner_charges() c where c.at >= m0), 0) * public.owner_keep() / 100.0, 2),
+    'reports_table', to_regclass('public.problem_reports') is not null,
+    'errors_table', to_regclass('public.client_errors') is not null,
+    'server_now', now()) into r;
+  return r;
+end $$;
+
+-- for the server function "notify" only (service role), once each morning: yesterday and this month in numbers.
+-- ok false: the e-mail of today went already (the schedule called again).
+create or replace function public.owner_daily() returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  d0 timestamptz := public.owner_day0(); y0 timestamptz := public.owner_day0() - interval '1 day';
+  v_day date := (now() at time zone 'Asia/Bangkok')::date; got date; e jsonb := '{}'::jsonb; mo jsonb; cur jsonb;
+begin
+  insert into public.owner_daily_sent (day) values (v_day) on conflict do nothing returning owner_daily_sent.day into got;
+  delete from public.owner_daily_sent s where s.day < v_day - 60;
+  if got is null then return jsonb_build_object('ok', false); end if;
+  if to_regclass('public.client_errors') is not null then
+    execute $q$ select jsonb_build_object(
+        'errors', count(*) filter (where message not in ('ai report', 'problem report', 'unclean exit')),
+        'exits', count(*) filter (where message = 'unclean exit'))
+      from public.client_errors where at >= $1 and at < $2 $q$ into e using y0, d0;
+  end if;
+  mo := public.owner_money_of(1);
+  cur := mo -> 'months' -> 0;
+  return jsonb_build_object('ok', true, 'day', to_char(y0 at time zone 'Asia/Bangkok', 'YYYY-MM-DD'),
+    'accounts', (select count(*) from auth.users),
+    'new_accounts', (select count(*) from auth.users u where u.created_at >= y0 and u.created_at < d0),
+    'active', (select count(*) from (
+        select d.owner from public.docs d where d.updated_at >= y0 and d.updated_at < d0
+        union select s.user_id from auth.sessions s
+          where greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at')) >= y0
+            and greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at')) < d0) x),
+    'reports', (select count(*) from public.owner_inbox(2) i where i.at >= y0 and i.at < d0),
+    'open', (select count(*) from public.owner_inbox(30) i where i.done_at is null),
+    'late', (select count(*) from public.owner_inbox(30) i where i.done_at is null and i.at < now() - interval '24 hours'),
+    'errors', coalesce((e ->> 'errors')::int, 0), 'exits', coalesce((e ->> 'exits')::int, 0), 'errors_table', e <> '{}'::jsonb,
+    'bought', (select count(*) from public.purchases pu where pu.env <> 'sandbox' and pu.first_at >= y0 and pu.first_at < d0),
+    'refunds', (select count(*) from public.purchases pu where pu.env <> 'sandbox' and pu.state = 'revoked' and pu.updated_at >= y0 and pu.updated_at < d0),
+    'ai_yday', round(coalesce((select sum(x.cost) from public.ai_calls x where x.at >= y0 and x.at < d0), 0) / 100.0, 2),
+    'net_month', cur -> 'net', 'ai_month', cur -> 'ai', 'fixed_month', cur -> 'fixed', 'profit_month', cur -> 'profit',
+    'payers', mo -> 'payers', 'mrr', mo -> 'mrr');
+end $$;
+
+revoke all on function public.owner_rate(text, numeric), public.owner_keep(), public.owner_charges(), public.owner_fixed(timestamptz),
+  public.owner_money_of(integer), public.owner_money(integer), public.owner_cost_save(jsonb), public.owner_cost_del(uuid),
+  public.owner_summary(), public.owner_daily()
+  from public, anon, authenticated;
+grant execute on function public.owner_money(integer), public.owner_cost_save(jsonb), public.owner_cost_del(uuid), public.owner_summary() to authenticated;
+grant execute on function public.owner_daily() to service_role;
+
+-- ======== 018_usage.sql ========
+
+-- 018_usage.sql: how people really use BURIN (task 5.2, owner asked 25 Nov and 10 Dec 2026, chose 10 Dec 2026: on unless
+-- the person turns it off). Builds on 002, 016, 017. Safe to run again. Deletes nothing.
+--
+-- The app of a signed-in account of the site's cloud (not a learner, not a screen that only shows) counts in the device:
+-- names of things and numbers only (which button, which AI task, where a plan stopped it, pen or finger, how long the app
+-- took to open). Never notebook content, names, codes or text. Once a day it sends the days before today, one row per
+-- account and day (usage_put). The person can turn it off in the app (usage_off deletes what was sent).
+-- After 30 days of use the app asks once how likely the person is to recommend BURIN (usage_nps, a score and the words
+-- the person chose to write).
+-- Nobody reads these rows but the owner's page, through owner_behavior() (016's gate), in totals.
+
+create table if not exists public.usage_days (
+  owner uuid not null references auth.users (id) on delete cascade,
+  day date not null,
+  ev jsonb not null default '{}'::jsonb,
+  meta jsonb not null default '{}'::jsonb,
+  at timestamptz not null default now(),
+  primary key (owner, day)
+);
+comment on table public.usage_days is 'what an account used on a day, names and counts only (018_usage.sql); sent by the app once a day';
+create index if not exists usage_days_day on public.usage_days (day);
+alter table public.usage_days enable row level security;
+revoke all on public.usage_days from anon, authenticated;
+
+create table if not exists public.usage_nps (
+  owner uuid primary key references auth.users (id) on delete cascade,
+  score integer not null check (score between 0 and 10),
+  why text not null default '' check (char_length(why) <= 500),
+  at timestamptz not null default now()
+);
+comment on table public.usage_nps is 'how likely an account is to recommend BURIN, asked once after 30 days (018_usage.sql)';
+alter table public.usage_nps enable row level security;
+revoke all on public.usage_nps from anon, authenticated;
+
+-- what a button is called, for the owner's page (first writer keeps it; the label of the app's own button)
+create table if not exists public.usage_labels (
+  id text primary key check (char_length(id) <= 40),
+  label text not null check (char_length(label) <= 40),
+  at timestamptz not null default now()
+);
+alter table public.usage_labels enable row level security;
+revoke all on public.usage_labels from anon, authenticated;
+
+-- the counts of one day of the signed-in account, added to what that day already has. Names are short words of
+-- letters, digits and : _ . - only; at most 300 a day; counts 0 to 100000. meta: v (release), os, plan, home, boot (ms).
+create or replace function public.usage_put(p_day date, p_ev jsonb, p_meta jsonb, p_labels jsonb default '{}'::jsonb) returns boolean
+language plpgsql security definer set search_path = public as $$
+declare me uuid := auth.uid(); clean jsonb := '{}'::jsonb; m jsonb := '{}'::jsonb; k text; v jsonb; n integer := 0; old jsonb;
+begin
+  if me is null then raise exception 'BURIN_USAGE' using errcode = '42501', hint = 'signin'; end if;
+  if p_day is null or p_day > (now() at time zone 'Asia/Bangkok')::date + 1 or p_day < (now() at time zone 'Asia/Bangkok')::date - 40 then return false; end if;
+  if jsonb_typeof(p_ev) <> 'object' then return false; end if;
+  for k, v in select * from jsonb_each(p_ev) loop
+    exit when n >= 300;
+    if k ~ '^[A-Za-z0-9:_.-]{1,40}$' and jsonb_typeof(v) = 'number' and (v #>> '{}')::numeric between 0 and 100000 then
+      clean := clean || jsonb_build_object(k, floor((v #>> '{}')::numeric)::int); n := n + 1;
+    end if;
+  end loop;
+  if jsonb_typeof(p_meta) = 'object' then
+    m := jsonb_strip_nulls(jsonb_build_object(
+      'v', left(regexp_replace(coalesce(p_meta ->> 'v', ''), '[^A-Za-z0-9._-]', '', 'g'), 40),
+      'os', left(regexp_replace(coalesce(p_meta ->> 'os', ''), '[^A-Za-z0-9 ._-]', '', 'g'), 30),
+      'plan', case when p_meta ->> 'plan' in ('free', 'learner', 'presenter', 'creator') then p_meta ->> 'plan' end,
+      'home', case when p_meta ->> 'home' in ('home', 'browser', 'app') then p_meta ->> 'home' end,
+      'boot', case when coalesce(p_meta ->> 'boot', '') ~ '^[0-9]{1,6}$' then (p_meta ->> 'boot')::int end));
+  end if;
+  select u.ev into old from public.usage_days u where u.owner = me and u.day = p_day;
+  if old is not null then
+    select coalesce(jsonb_object_agg(key, least(100000, coalesce((old ->> key)::int, 0) + coalesce((clean ->> key)::int, 0))), '{}'::jsonb) into clean
+    from (select jsonb_object_keys(old) as key union select jsonb_object_keys(clean)) ks;
+  end if;
+  insert into public.usage_days (owner, day, ev, meta) values (me, p_day, clean, m)
+  on conflict (owner, day) do update set ev = excluded.ev, meta = public.usage_days.meta || excluded.meta, at = now();
+  delete from public.usage_days where owner = me and day < (now() at time zone 'Asia/Bangkok')::date - 400; -- kept 400 days (policy)
+  if jsonb_typeof(p_labels) = 'object' then
+    insert into public.usage_labels (id, label)
+    select l.key, left(regexp_replace(l.value #>> '{}', '\s+', ' ', 'g'), 40) from jsonb_each(p_labels) l
+    where l.key ~ '^[A-Za-z][A-Za-z0-9_-]{1,39}$' and jsonb_typeof(l.value) = 'string' and char_length(btrim(l.value #>> '{}')) between 1 and 40
+    limit 60
+    on conflict (id) do nothing;
+  end if;
+  return true;
+end $$;
+
+-- the answer of the one question (a second answer replaces the first)
+create or replace function public.usage_nps_put(p_score integer, p_why text) returns boolean
+language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null then raise exception 'BURIN_USAGE' using errcode = '42501', hint = 'signin'; end if;
+  if p_score is null or p_score < 0 or p_score > 10 then return false; end if;
+  insert into public.usage_nps (owner, score, why) values (auth.uid(), p_score, left(coalesce(p_why, ''), 500))
+  on conflict (owner) do update set score = excluded.score, why = excluded.why, at = now();
+  return true;
+end $$;
+
+-- for the app: how old the account is (days) and whether it answered the question
+create or replace function public.usage_me() returns jsonb
+language sql stable security definer set search_path = public as $$
+  select jsonb_build_object('age', (select floor(extract(epoch from now() - u.created_at) / 86400)::int from auth.users u where u.id = auth.uid()),
+    'nps', (select n.at from public.usage_nps n where n.owner = auth.uid()));
+$$;
+
+-- turned off in the app: what was sent goes away
+create or replace function public.usage_off() returns boolean
+language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null then return false; end if;
+  delete from public.usage_days where owner = auth.uid();
+  return true;
+end $$;
+
+-- the owner's page: totals of the last p_weeks weeks
+create or replace function public.owner_behavior(p_weeks integer) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare w integer := greatest(1, least(coalesce(p_weeks, 4), 26)); d0 date := (now() at time zone 'Asia/Bangkok')::date;
+  since date; r jsonb;
+begin
+  perform public.owner_gate();
+  since := d0 - w * 7;
+  with u as (select * from public.usage_days x where x.day >= since and x.day < d0),
+  e as (select u.owner, u.day, k.key, (k.value #>> '{}')::int as n from u cross join lateral jsonb_each(u.ev) k),
+  people as (select count(distinct owner) as n from u),
+  fresh as (select x.id, x.created_at from auth.users x where x.created_at >= now() - interval '90 days')
+  select jsonb_build_object(
+    'weeks', w, 'from', since, 'to', d0 - 1,
+    'senders', (select n from people),
+    'accounts', (select count(*) from auth.users),
+    'features', coalesce((select jsonb_agg(t order by t.users desc, t.n desc) from (
+        select e.key, count(distinct e.owner) as users, sum(e.n) as n, max(l.label) as label
+        from e left join public.usage_labels l on l.id = substring(e.key from 3)
+        where e.key !~ '^(wall|perf|up):' group by e.key order by count(distinct e.owner) desc, sum(e.n) desc limit 60) t), '[]'::jsonb),
+    'walls', coalesce((select jsonb_agg(t order by t.users desc) from (
+        select substring(e.key from 6) as name, count(distinct e.owner) as users, sum(e.n) as n from e where e.key like 'wall:%' group by 1) t), '[]'::jsonb),
+    'input', coalesce((select jsonb_object_agg(t.k, t.users) from (
+        select substring(e.key from 4) as k, count(distinct e.owner) as users from e where e.key like 'up:%' group by 1) t), '{}'::jsonb),
+    'weekly', coalesce((select jsonb_agg(t order by t.wk) from (
+        select (u.day - ((u.day - since) % 7)) as wk, count(distinct u.owner) as users,
+          count(distinct u.owner) filter (where coalesce((u.ev ->> 'up:pen')::int, 0) + coalesce((u.ev ->> 'up:touch')::int, 0) + coalesce((u.ev ->> 'up:mouse')::int, 0) >= 20) as writers
+        from u group by 1) t), '[]'::jsonb),
+    'plans', coalesce((select jsonb_object_agg(t.plan, t.users) from (
+        select coalesce(u.meta ->> 'plan', '?') as plan, count(distinct u.owner) as users from u group by 1) t), '{}'::jsonb),
+    'os', coalesce((select jsonb_agg(t order by t.users desc) from (
+        select coalesce(nullif(split_part(u.meta ->> 'os', ' ', 1), ''), '?') as os, count(distinct u.owner) as users,
+          percentile_disc(0.5) within group (order by (u.meta ->> 'boot')::int) as boot50,
+          percentile_disc(0.9) within group (order by (u.meta ->> 'boot')::int) as boot90
+        from u group by 1) t), '[]'::jsonb),
+    'funnel', jsonb_build_object(
+        'signed', (select count(*) from fresh),
+        'notebook', (select count(*) from fresh f where exists (select 1 from public.docs d where d.owner = f.id and d.path ~ '^notebooks/[^/]+$' and coalesce(d.data ->> 'from', '') !~ '^(class|lecture)-' and coalesce(d.data ->> 'sample', '') <> '1')),
+        'pages10', (select count(*) from fresh f where (select count(*) from public.docs d where d.owner = f.id and d.path ~ '^pages/[^/]+$') >= 10),
+        'live', (select count(*) from fresh f where exists (select 1 from public.shares s where s.owner = f.id and s.id like 'room-%')),
+        'homework', (select count(*) from fresh f where exists (select 1 from public.assignments a where a.owner = f.id)),
+        'bought', (select count(*) from fresh f where exists (select 1 from public.purchases p where p.owner = f.id and p.env <> 'sandbox' and p.state not in ('pending', 'revoked')))),
+    'cohorts', coalesce((select jsonb_agg(t order by t.m) from (
+        select to_char(x.created_at at time zone 'Asia/Bangkok', 'YYYY-MM') as m, count(*) as n,
+          count(*) filter (where exists (select 1 from public.usage_days y where y.owner = x.id)) as senders,
+          count(*) filter (where exists (select 1 from public.usage_days y where y.owner = x.id and y.day between (x.created_at at time zone 'Asia/Bangkok')::date + 7 and (x.created_at at time zone 'Asia/Bangkok')::date + 30)) as m1,
+          count(*) filter (where exists (select 1 from public.usage_days y where y.owner = x.id and y.day between (x.created_at at time zone 'Asia/Bangkok')::date + 31 and (x.created_at at time zone 'Asia/Bangkok')::date + 60)) as m2,
+          count(*) filter (where exists (select 1 from public.usage_days y where y.owner = x.id and y.day between (x.created_at at time zone 'Asia/Bangkok')::date + 61 and (x.created_at at time zone 'Asia/Bangkok')::date + 90)) as m3,
+          count(*) filter (where x.created_at < now() - interval '31 days') as e1, count(*) filter (where x.created_at < now() - interval '61 days') as e2,
+          count(*) filter (where x.created_at < now() - interval '91 days') as e3
+        from auth.users x where x.created_at >= date_trunc('month', now() at time zone 'Asia/Bangkok') - interval '5 months'
+        group by 1) t), '[]'::jsonb),
+    'nps', jsonb_build_object(
+        'n', (select count(*) from public.usage_nps),
+        'promoters', (select count(*) from public.usage_nps where score >= 9),
+        'passives', (select count(*) from public.usage_nps where score between 7 and 8),
+        'detractors', (select count(*) from public.usage_nps where score <= 6),
+        'recent', coalesce((select jsonb_agg(t order by t.at desc) from (
+            select n.score, n.why, n.at, public.plan_of(n.owner) as plan from public.usage_nps n where n.why <> '' order by n.at desc limit 30) t), '[]'::jsonb)),
+    'server_now', now()) into r;
+  return r;
+end $$;
+
+revoke all on function public.usage_put(date, jsonb, jsonb, jsonb), public.usage_nps_put(integer, text), public.usage_me(), public.usage_off(),
+  public.owner_behavior(integer) from public, anon, authenticated;
+grant execute on function public.usage_put(date, jsonb, jsonb, jsonb), public.usage_nps_put(integer, text), public.usage_me(), public.usage_off(),
+  public.owner_behavior(integer) to authenticated;
 
 commit;
