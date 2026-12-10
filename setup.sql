@@ -1,6 +1,6 @@
 -- BURIN : ตั้งค่าฐานข้อมูล Supabase
 -- วางทั้งไฟล์นี้ใน SQL Editor ของโปรเจกต์ แล้วกด Run รันซ้ำได้ไม่เสียหาย และไม่ลบข้อมูลที่มีอยู่
--- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
+-- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
 -- ทุกส่วนรันในคราวเดียว ถ้าส่วนใดไม่สำเร็จ ฐานข้อมูลจะกลับเป็นเหมือนก่อนรัน
 
 begin;
@@ -1987,5 +1987,289 @@ revoke all on function public.ai_state(uuid), public.ai_record(uuid, boolean, in
   from public, anon, authenticated;
 grant execute on function public.ai_state(uuid), public.ai_record(uuid, boolean, integer, integer, text, boolean) to service_role;
 grant execute on function public.my_ai() to authenticated;
+
+-- ======== 016_owner.sql ========
+
+-- 016_owner.sql: the owner's page on a phone (task 4.5 session 1, owner 9 Dec 2026). Builds on 002, 006, 007, 011, 014.
+-- Safe to run again. Deletes nothing.
+--
+-- admin.html of the central cloud site signs in with an ordinary BURIN account. It reads only through the functions
+-- owner_* below. Each one is security definer and first checks that auth.uid() is in public.owners; anyone else gets
+-- the error BURIN_OWNER and nothing else. The page never holds the service_role key.
+-- Numbers are totals. Who sent a report stays hidden: its e-mail (only when the person typed one), the picture of the
+-- page and the account behind a reported room come one at a time, when the owner taps (owner_report_more).
+-- The reports themselves live in problem_reports and client_errors (sql/problem_reports.sql, sql/client_errors.sql,
+-- run once in the project of the site). Those two files are not part of setup.sql, so the functions here read them only
+-- when they are there (to_regclass and dynamic SQL): this file runs on a project without them, and the page shows none.
+--
+-- To make an account the owner (SQL Editor of the project, with the e-mail of that account):
+--   insert into public.owners (user_id) select id from auth.users where email = 'the e-mail' on conflict do nothing;
+-- To take it away: delete from public.owners where user_id = (select id from auth.users where email = 'the e-mail');
+
+create table if not exists public.owners (
+  user_id uuid primary key references auth.users (id) on delete cascade,
+  added_at timestamptz not null default now(),
+  note text
+);
+comment on table public.owners is 'accounts that may open admin.html (016_owner.sql); added by hand in the SQL Editor';
+alter table public.owners enable row level security;
+revoke all on public.owners from anon, authenticated;
+
+-- reports the owner has dealt with: src 'problem' (problem_reports) or 'error' (client_errors: 'ai report', 'problem report')
+create table if not exists public.owner_handled (
+  src text not null check (src in ('problem', 'error')),
+  ref uuid not null,
+  at timestamptz not null default now(),
+  by uuid references auth.users (id) on delete set null,
+  primary key (src, ref)
+);
+comment on table public.owner_handled is 'reports marked as dealt with on admin.html (016_owner.sql)';
+alter table public.owner_handled enable row level security;
+revoke all on public.owner_handled from anon, authenticated;
+
+-- e-mails the server function "notify" sent today (a flood of reports never becomes a flood of mail)
+create table if not exists public.owner_mail (
+  day date primary key,
+  n integer not null default 0,
+  last timestamptz
+);
+alter table public.owner_mail enable row level security;
+revoke all on public.owner_mail from anon, authenticated;
+
+insert into public.burin_settings (key, value, note) values
+  ('owner_mail_day', '30', 'e-mails about new reports a day at most (server function notify, 016_owner.sql); empty or 0: none')
+on conflict (key) do nothing;
+
+-- the day and the month of the owner's page are those of Thailand
+create or replace function public.owner_day0() returns timestamptz
+language sql stable as $$ select date_trunc('day', now() at time zone 'Asia/Bangkok') at time zone 'Asia/Bangkok' $$;
+create or replace function public.owner_month0() returns timestamptz
+language sql stable as $$ select date_trunc('month', now() at time zone 'Asia/Bangkok') at time zone 'Asia/Bangkok' $$;
+
+-- is the one asking an owner (the page asks this first; the answer tells nothing else)
+create or replace function public.owner_ok() returns boolean
+language sql stable security definer set search_path = public as $$
+  select auth.uid() is not null and exists (select 1 from public.owners o where o.user_id = auth.uid());
+$$;
+
+create or replace function public.owner_gate() returns void
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.owner_ok() then raise exception 'BURIN_OWNER' using errcode = '42501', hint = 'owner'; end if;
+end $$;
+
+-- every report of the last p_days days, both tables, one shape. kind: bug idea other (problem_reports), content (a
+-- learner reported a room, info 'report=content ...'), ai (client_errors 'ai report'), short (client_errors 'problem
+-- report': the words alone, sent while problem_reports was missing). No e-mail and no picture here, only whether there is one.
+create or replace function public.owner_inbox(p_days integer)
+returns table (src text, id uuid, at timestamptz, kind text, message text, info text, device text, version text,
+  has_shot boolean, has_contact boolean, done_at timestamptz)
+language plpgsql stable security definer set search_path = public as $$
+declare q text := ''; since timestamptz := now() - make_interval(days => greatest(1, least(coalesce(p_days, 30), 120)));
+begin
+  if to_regclass('public.problem_reports') is not null then
+    q := 'select ''problem''::text, p.id, p.at, case when p.info like ''report=content%'' then ''content'' else p.kind end,'
+      || ' p.message, p.info, p.device, p.version, p.shot is not null, p.contact <> '''', h.at'
+      || ' from public.problem_reports p left join public.owner_handled h on h.src = ''problem'' and h.ref = p.id where p.at >= $1';
+  end if;
+  if to_regclass('public.client_errors') is not null then
+    q := q || case when q = '' then '' else ' union all ' end
+      || 'select ''error''::text, e.id, e.at, case e.message when ''ai report'' then ''ai'' else ''short'' end,'
+      || ' case e.message when ''ai report'' then e.place else coalesce(substring(e.place from '' m=(.*)$''), e.place) end,'
+      || ' case e.message when ''ai report'' then '''' else coalesce(substring(e.place from ''^k=(\S+)''), '''') end,'
+      || ' e.device, e.version, false, e.place ~ ''(^| )c=\S'', h.at'
+      || ' from public.client_errors e left join public.owner_handled h on h.src = ''error'' and h.ref = e.id'
+      || ' where e.at >= $1 and e.message in (''ai report'', ''problem report'')';
+  end if;
+  if q = '' then return; end if;
+  return query execute q using since;
+end $$;
+
+-- the four numbers on top and what the page needs to know first
+create or replace function public.owner_summary() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare d0 timestamptz := public.owner_day0(); m0 timestamptz := public.owner_month0(); r jsonb;
+begin
+  perform public.owner_gate();
+  select jsonb_build_object(
+    'open', (select count(*) from public.owner_inbox(30) i where i.done_at is null),
+    'late', (select count(*) from public.owner_inbox(30) i where i.done_at is null and i.at < now() - interval '24 hours'),
+    'users_today', (select count(*) from (
+        select d.owner as u from public.docs d where d.updated_at >= d0
+        union select s.user_id from auth.sessions s
+          where greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at')) >= d0) x),
+    'accounts', (select count(*) from auth.users),
+    'new_today', (select count(*) from auth.users u where u.created_at >= d0),
+    'ai_month', (select coalesce(sum(c.cost), 0) from public.ai_calls c where c.at >= m0),
+    'ai_calls_month', (select count(*) from public.ai_calls c where c.at >= m0),
+    'revenue_month', null,
+    'reports_table', to_regclass('public.problem_reports') is not null,
+    'errors_table', to_regclass('public.client_errors') is not null,
+    'server_now', now()) into r;
+  return r;
+end $$;
+
+-- the reports: p_open true gives those not dealt with, the oldest first (the 24 hours run out first there);
+-- false gives all of the last 30 days, the newest first
+create or replace function public.owner_reports(p_open boolean, p_limit integer) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare r jsonb;
+begin
+  perform public.owner_gate();
+  select coalesce(jsonb_agg(to_jsonb(x) order by case when p_open then extract(epoch from x.at) else -extract(epoch from x.at) end), '[]'::jsonb) into r
+  from (select i.* from public.owner_inbox(30) i where not p_open or i.done_at is null
+        order by case when p_open then extract(epoch from i.at) else -extract(epoch from i.at) end
+        limit greatest(1, least(coalesce(p_limit, 100), 300))) x;
+  return r;
+end $$;
+
+-- one thing the page keeps hidden until the owner taps: 'shot' the picture of the page, 'contact' the e-mail the person
+-- typed, 'room' the account that owns a reported room (e-mail, when it was made, banned until)
+create or replace function public.owner_report_more(p_src text, p_id uuid, p_what text) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare v text; code text; who uuid; u jsonb;
+begin
+  perform public.owner_gate();
+  if p_src = 'problem' and to_regclass('public.problem_reports') is not null then
+    if p_what = 'shot' then execute 'select shot from public.problem_reports where id = $1' into v using p_id; return to_jsonb(v); end if;
+    if p_what = 'contact' then execute 'select nullif(contact, '''') from public.problem_reports where id = $1' into v using p_id; return to_jsonb(v); end if;
+    if p_what = 'room' then execute 'select substring(info from ''room=([A-Za-z0-9]+)'') from public.problem_reports where id = $1' into code using p_id; end if;
+  elsif p_src = 'error' and to_regclass('public.client_errors') is not null then
+    if p_what = 'contact' then
+      execute 'select substring(place from ''(?:^| )c=(\S+)'') from public.client_errors where id = $1 and message = ''problem report''' into v using p_id;
+      return to_jsonb(v);
+    end if;
+    if p_what = 'shot' then return 'null'::jsonb; end if;
+  end if;
+  if p_what <> 'room' or code is null then return 'null'::jsonb; end if;
+  select s.owner into who from public.shares s where s.id = 'room-' || code;
+  if who is null then return jsonb_build_object('room', code, 'found', false); end if;
+  select to_jsonb(x) into u from auth.users x where x.id = who;
+  return jsonb_build_object('room', code, 'found', true, 'email', u ->> 'email', 'since', u ->> 'created_at',
+    'banned_until', u ->> 'banned_until', 'plan', public.plan_of(who),
+    'reports', (select count(*) from public.owner_inbox(120) i where i.kind = 'content' and i.info like '%room=' || code || '%'));
+end $$;
+
+-- dealt with (p_done true) or back to not yet
+create or replace function public.owner_report_done(p_src text, p_id uuid, p_done boolean) returns boolean
+language plpgsql security definer set search_path = public as $$
+begin
+  perform public.owner_gate();
+  if p_src not in ('problem', 'error') or p_id is null then return false; end if;
+  if p_done then
+    insert into public.owner_handled (src, ref, by) values (p_src, p_id, auth.uid()) on conflict (src, ref) do nothing;
+  else
+    delete from public.owner_handled h where h.src = p_src and h.ref = p_id;
+  end if;
+  return true;
+end $$;
+
+-- how steady the app is over the last p_days days (client_errors without the reports): the errors seen most, the
+-- unclean exits by release and by what was on screen (w= of the note), and a count a day
+create or replace function public.owner_errors(p_days integer) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare since timestamptz := now() - make_interval(days => greatest(1, least(coalesce(p_days, 7), 90))); r jsonb;
+begin
+  perform public.owner_gate();
+  if to_regclass('public.client_errors') is null then return jsonb_build_object('table', false); end if;
+  execute $q$
+    with e as (select * from public.client_errors where at >= $1 and message not in ('ai report', 'problem report'))
+    select jsonb_build_object('table', true, 'days', $2,
+      'errors', (select count(*) from e where message <> 'unclean exit'),
+      'exits', (select count(*) from e where message = 'unclean exit'),
+      'top', coalesce((select jsonb_agg(t order by t.n desc, t.last desc) from (
+          select left(message, 160) as message, left(min(place), 160) as place, count(*) as n, max(at) as last,
+            count(distinct device) as devices, string_agg(distinct version, ' ' order by version) as versions
+          from e where message <> 'unclean exit' group by left(message, 160) order by count(*) desc, max(at) desc limit 25) t), '[]'::jsonb),
+      'by_version', coalesce((select jsonb_agg(t order by t.last desc) from (
+          select version, count(*) filter (where message = 'unclean exit') as exits, count(*) filter (where message <> 'unclean exit') as errors,
+            max(at) as last
+          from e group by version order by max(at) desc limit 12) t), '[]'::jsonb),
+      'exit_where', coalesce((select jsonb_agg(t order by t.n desc) from (
+          select coalesce(substring(place from '(?:^| )w=(\S+)'), '?') as w, count(*) as n
+          from e where message = 'unclean exit' group by 1 order by 2 desc limit 12) t), '[]'::jsonb),
+      'by_day', coalesce((select jsonb_agg(t order by t.day) from (
+          select to_char(at at time zone 'Asia/Bangkok', 'YYYY-MM-DD') as day,
+            count(*) filter (where message <> 'unclean exit') as errors, count(*) filter (where message = 'unclean exit') as exits
+          from e group by 1) t), '[]'::jsonb))
+  $q$ into r using since, extract(day from now() - since)::int;
+  return r;
+end $$;
+
+-- how BURIN is used: accounts, new ones a day (14 days), accounts in use (a sign-in used or a notebook written),
+-- plans, live rooms, homework, space. Totals only.
+create or replace function public.owner_usage() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare d0 timestamptz := public.owner_day0(); r jsonb;
+begin
+  perform public.owner_gate();
+  with act as (
+    select d.owner as u, d.updated_at as t from public.docs d where d.updated_at >= d0 - interval '29 days'
+    union all
+    select s.user_id, greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at'))
+    from auth.sessions s where greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at')) >= d0 - interval '29 days'
+  )
+  select jsonb_build_object(
+    'accounts', (select count(*) from auth.users),
+    'confirmed', (select count(*) from auth.users u where u.email_confirmed_at is not null),
+    'new_7', (select count(*) from auth.users u where u.created_at >= d0 - interval '6 days'),
+    'new_30', (select count(*) from auth.users u where u.created_at >= d0 - interval '29 days'),
+    'new_by_day', (select jsonb_agg(jsonb_build_object('day', to_char(g at time zone 'Asia/Bangkok', 'YYYY-MM-DD'),
+        'n', (select count(*) from auth.users u where u.created_at >= g and u.created_at < g + interval '1 day')) order by g)
+      from generate_series(d0 - interval '13 days', d0, interval '1 day') g),
+    'active_1', (select count(distinct a.u) from act a where a.t >= d0),
+    'active_7', (select count(distinct a.u) from act a where a.t >= d0 - interval '6 days'),
+    'active_30', (select count(distinct a.u) from act a),
+    'plans', (select coalesce(jsonb_object_agg(p.plan, p.n), '{}'::jsonb) from (
+        select public.plan_of(u.id) as plan, count(*) as n from auth.users u group by 1) p),
+    'rooms_now', (select count(distinct s.code) from public.room_seats s where s.at > now() - interval '3 minutes'),
+    'learners_now', (select count(*) from public.room_seats s where s.at > now() - interval '3 minutes'),
+    'rooms_new_7', (select count(*) from public.shares s where s.id like 'room-%' and s.created_at >= d0 - interval '6 days'),
+    'rooms_all', (select count(*) from public.shares s where s.id like 'room-%'),
+    'hw_7', (select count(*) from public.assignments a where a.created_at >= d0 - interval '6 days'),
+    'hw_30', (select count(*) from public.assignments a where a.created_at >= d0 - interval '29 days'),
+    'hw_open', (select count(*) from public.assignments a where public.hw_taking(a.open, a.due, a.data)),
+    'subs_7', (select count(*) from public.submissions s where s.created_at >= d0 - interval '6 days'),
+    'teachers_hw_30', (select count(distinct a.owner) from public.assignments a where a.created_at >= d0 - interval '29 days'),
+    'bytes', (select coalesce(sum(x.docs_bytes + x.file_bytes + x.hw_bytes), 0) from public.account_usage x),
+    'bytes_files', (select coalesce(sum(x.file_bytes), 0) from public.account_usage x),
+    'bytes_top', (select coalesce(jsonb_agg(t.b order by t.b desc), '[]'::jsonb) from (
+        select x.docs_bytes + x.file_bytes + x.hw_bytes as b from public.account_usage x order by 1 desc limit 5) t),
+    'near_full', (select count(*) from public.account_usage x
+        where public.quota_of(x.owner) > 0 and x.docs_bytes + x.file_bytes + x.hw_bytes >= 0.9 * public.quota_of(x.owner)),
+    'ai_calls_7', (select count(*) from public.ai_calls c where c.at >= d0 - interval '6 days'),
+    'ai_users_7', (select count(distinct c.owner) from public.ai_calls c where c.at >= d0 - interval '6 days'),
+    'server_now', now()) into r;
+  return r;
+end $$;
+
+-- for the server function "notify" only (service role): may one more e-mail go today (counted when it may), and how
+-- many reports wait. { ok, sent, open, late }
+create or replace function public.owner_mail_next() returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare cap bigint := public.burin_num('owner_mail_day', 0); d date := (now() at time zone 'Asia/Bangkok')::date; k integer;
+begin
+  insert into public.owner_mail (day, n) values (d, 0) on conflict (day) do nothing;
+  select m.n into k from public.owner_mail m where m.day = d for update;
+  if cap > 0 and k < cap then
+    update public.owner_mail m set n = m.n + 1, last = now() where m.day = d;
+    k := k + 1;
+  else
+    cap := 0;
+  end if;
+  delete from public.owner_mail m where m.day < d - 60;
+  return jsonb_build_object('ok', cap > 0, 'sent', k,
+    'open', (select count(*) from public.owner_inbox(30) i where i.done_at is null),
+    'late', (select count(*) from public.owner_inbox(30) i where i.done_at is null and i.at < now() - interval '24 hours'));
+end $$;
+
+revoke all on function public.owner_day0(), public.owner_month0(), public.owner_ok(), public.owner_gate(), public.owner_inbox(integer),
+  public.owner_summary(), public.owner_reports(boolean, integer), public.owner_report_more(text, uuid, text),
+  public.owner_report_done(text, uuid, boolean), public.owner_errors(integer), public.owner_usage(), public.owner_mail_next()
+  from public, anon, authenticated;
+grant execute on function public.owner_ok(), public.owner_summary(), public.owner_reports(boolean, integer),
+  public.owner_report_more(text, uuid, text), public.owner_report_done(text, uuid, boolean), public.owner_errors(integer),
+  public.owner_usage() to authenticated;
+grant execute on function public.owner_mail_next() to service_role;
 
 commit;
