@@ -1,6 +1,6 @@
 -- BURIN : ตั้งค่าฐานข้อมูล Supabase
 -- วางทั้งไฟล์นี้ใน SQL Editor ของโปรเจกต์ แล้วกด Run รันซ้ำได้ไม่เสียหาย และไม่ลบข้อมูลที่มีอยู่
--- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
+-- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
 -- ทุกส่วนรันในคราวเดียว ถ้าส่วนใดไม่สำเร็จ ฐานข้อมูลจะกลับเป็นเหมือนก่อนรัน
 
 begin;
@@ -2720,5 +2720,69 @@ revoke all on function public.usage_put(date, jsonb, jsonb, jsonb), public.usage
   public.owner_behavior(integer) from public, anon, authenticated;
 grant execute on function public.usage_put(date, jsonb, jsonb, jsonb), public.usage_nps_put(integer, text), public.usage_me(), public.usage_off(),
   public.owner_behavior(integer) to authenticated;
+
+-- ======== 019_cost.sql ========
+
+-- 019_cost.sql: how fast the writing is on real devices and what each account costs (task 5.2 session 2, 12 Dec 2026).
+-- Builds on 002, 014, 016, 018. Safe to run again. Deletes nothing. Adds one function for the owner's page.
+--
+-- The app (switch "uzcost") adds to the day's counts of 018, under names that start with perf: (owner_behavior leaves
+-- them out of the list of what is used):
+--   perf:ink16 perf:ink33 perf:ink50 perf:ink100 perf:ink200 perf:ink999  how long a pen or finger move waited for the
+--       next frame on the screen, at most one sample a second while writing, counted in those buckets of milliseconds
+--   perf:lv perf:lvkb    messages a teacher sent into a live room, and about how many KB
+--   perf:exp perf:expkb  files exported, and their KB
+-- Space comes from account_usage (002) and the cost of AI of BURIN from ai_calls (014), both already in the database.
+-- owner_cost() answers totals only: no account id, e-mail or name.
+
+create or replace function public.owner_cost(p_weeks integer) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare w integer := greatest(1, least(coalesce(p_weeks, 4), 26)); d0 date := (now() at time zone 'Asia/Bangkok')::date;
+  since date; r jsonb;
+begin
+  perform public.owner_gate();
+  since := d0 - w * 7;
+  with u as (select * from public.usage_days x where x.day >= since and x.day < d0),
+  per as (select u.owner,
+      sum(coalesce((u.ev ->> 'perf:lv')::bigint, 0)) as lv, sum(coalesce((u.ev ->> 'perf:lvkb')::bigint, 0)) as lvkb,
+      sum(coalesce((u.ev ->> 'perf:exp')::bigint, 0)) as ex, sum(coalesce((u.ev ->> 'perf:expkb')::bigint, 0)) as exkb
+    from u group by u.owner),
+  ink as (select coalesce(nullif(split_part(u.meta ->> 'os', ' ', 1), ''), '?') as os, u.owner,
+      coalesce((u.ev ->> 'perf:ink16')::bigint, 0) as b16, coalesce((u.ev ->> 'perf:ink33')::bigint, 0) as b33,
+      coalesce((u.ev ->> 'perf:ink50')::bigint, 0) as b50, coalesce((u.ev ->> 'perf:ink100')::bigint, 0) as b100,
+      coalesce((u.ev ->> 'perf:ink200')::bigint, 0) as b200, coalesce((u.ev ->> 'perf:ink999')::bigint, 0) as b999
+    from u),
+  sp as (select a.owner, a.docs_bytes + a.file_bytes + a.hw_bytes as b, public.plan_of(a.owner) as plan
+    from public.account_usage a where a.docs_bytes + a.file_bytes + a.hw_bytes > 0),
+  ai as (select c.owner, sum(c.cost) as cost, count(*) as n from public.ai_calls c
+    where c.at >= (since::timestamp at time zone 'Asia/Bangkok') and c.at < (d0::timestamp at time zone 'Asia/Bangkok') group by c.owner)
+  select jsonb_build_object(
+    'weeks', w, 'from', since, 'to', d0 - 1,
+    'ink', coalesce((select jsonb_agg(t order by t.n desc) from (
+        select i.os, count(distinct i.owner) filter (where i.b16 + i.b33 + i.b50 + i.b100 + i.b200 + i.b999 > 0) as users,
+          sum(i.b16 + i.b33 + i.b50 + i.b100 + i.b200 + i.b999) as n,
+          jsonb_build_array(sum(i.b16), sum(i.b33), sum(i.b50), sum(i.b100), sum(i.b200), sum(i.b999)) as b
+        from ink i group by i.os having sum(i.b16 + i.b33 + i.b50 + i.b100 + i.b200 + i.b999) > 0) t), '[]'::jsonb),
+    'live', (select jsonb_build_object('users', count(*), 'msgs', coalesce(sum(p.lv), 0), 'kb', coalesce(sum(p.lvkb), 0),
+        'kb50', percentile_disc(0.5) within group (order by p.lvkb), 'kb90', percentile_disc(0.9) within group (order by p.lvkb), 'kbmax', max(p.lvkb))
+      from per p where p.lv > 0),
+    'export', (select jsonb_build_object('users', count(*), 'files', coalesce(sum(p.ex), 0), 'kb', coalesce(sum(p.exkb), 0),
+        'kb90', percentile_disc(0.9) within group (order by p.exkb), 'kbmax', max(p.exkb))
+      from per p where p.ex > 0),
+    'space', (select jsonb_build_object('users', count(*), 'bytes', coalesce(sum(s.b), 0),
+        'b50', percentile_disc(0.5) within group (order by s.b), 'b90', percentile_disc(0.9) within group (order by s.b), 'bmax', max(s.b),
+        'plans', coalesce((select jsonb_object_agg(q.plan, jsonb_build_object('users', q.users, 'avg', q.avg)) from (
+            select s2.plan, count(*) as users, round(avg(s2.b)) as avg from sp s2 group by s2.plan) q), '{}'::jsonb))
+      from sp s),
+    'ai', (select jsonb_build_object('users', count(*), 'calls', coalesce(sum(a.n), 0), 'cost', coalesce(round(sum(a.cost)), 0),
+        'cost50', round(percentile_disc(0.5) within group (order by a.cost)), 'cost90', round(percentile_disc(0.9) within group (order by a.cost)),
+        'costmax', round(max(a.cost)))
+      from ai a),
+    'server_now', now()) into r;
+  return r;
+end $$;
+
+revoke all on function public.owner_cost(integer) from public, anon, authenticated;
+grant execute on function public.owner_cost(integer) to authenticated;
 
 commit;
