@@ -1,6 +1,6 @@
 -- BURIN : ตั้งค่าฐานข้อมูล Supabase
 -- วางทั้งไฟล์นี้ใน SQL Editor ของโปรเจกต์ แล้วกด Run รันซ้ำได้ไม่เสียหาย และไม่ลบข้อมูลที่มีอยู่
--- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
+-- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
 -- ทุกส่วนรันในคราวเดียว ถ้าส่วนใดไม่สำเร็จ ฐานข้อมูลจะกลับเป็นเหมือนก่อนรัน
 
 begin;
@@ -2846,5 +2846,271 @@ end $$;
 
 revoke all on function public.owner_cost(integer) from public, anon, authenticated;
 grant execute on function public.owner_cost(integer) to authenticated;
+
+-- ======== 021_skip.sql ========
+
+-- 021_skip.sql: the owner's page leaves out the owner's own accounts and test accounts (owner asked 12 Dec 2026).
+-- Builds on 016, 017, 018, 020. Safe to run again. Deletes nothing: the rows stay, only what the page counts changes.
+--
+-- An account in public.owners (016) or in public.owner_skip (here) is left out of what tells how customers use BURIN:
+-- accounts, sign-ups, accounts in use, plans, live rooms, homework, space, the behaviour of 018 (buttons, input, the way
+-- new accounts go, months of sign-up, the one question) and the per-account numbers of 020 (speed, live rooms, exports,
+-- space, AI per account). Money stays whole: income, the cost of AI of the month and the morning e-mail's money count
+-- every account, because those are real baht. Errors and reports carry no account, so they stay too.
+-- owner_summary() answers skipped: how many accounts are left out.
+--
+-- To leave out a test account (SQL Editor of the project, with the e-mail of that account):
+--   insert into public.owner_skip (user_id, note) select id, 'test' from auth.users where email = 'the e-mail' on conflict do nothing;
+-- To count it again: delete from public.owner_skip where user_id = (select id from auth.users where email = 'the e-mail');
+
+create table if not exists public.owner_skip (
+  user_id uuid primary key references auth.users (id) on delete cascade,
+  added_at timestamptz not null default now(),
+  note text
+);
+comment on table public.owner_skip is 'test accounts the owner page does not count (021_skip.sql); added by hand in the SQL Editor';
+alter table public.owner_skip enable row level security;
+revoke all on public.owner_skip from anon, authenticated;
+
+-- the accounts the owner's page leaves out: the owners and the test accounts
+create or replace function public.owner_skip_ids() returns setof uuid
+language sql stable set search_path = public as $$
+  select o.user_id from public.owners o union select s.user_id from public.owner_skip s
+$$;
+
+-- 017's, without the left-out accounts in the counts of people (income and AI stay whole)
+create or replace function public.owner_summary() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare d0 timestamptz := public.owner_day0(); m0 timestamptz := public.owner_month0(); r jsonb;
+begin
+  perform public.owner_gate();
+  select jsonb_build_object(
+    'open', (select count(*) from public.owner_inbox(30) i where i.done_at is null),
+    'late', (select count(*) from public.owner_inbox(30) i where i.done_at is null and i.at < now() - interval '24 hours'),
+    'users_today', (select count(*) from (
+        select d.owner as u from public.docs d where d.updated_at >= d0 and d.owner not in (select public.owner_skip_ids())
+        union select s.user_id from auth.sessions s
+          where greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at')) >= d0 and s.user_id not in (select public.owner_skip_ids())) x),
+    'accounts', (select count(*) from auth.users u where u.id not in (select public.owner_skip_ids())),
+    'new_today', (select count(*) from auth.users u where u.created_at >= d0 and u.id not in (select public.owner_skip_ids())),
+    'skipped', (select count(*) from auth.users u where u.id in (select public.owner_skip_ids())),
+    'ai_month', (select coalesce(sum(c.cost), 0) from public.ai_calls c where c.at >= m0),
+    'ai_calls_month', (select count(*) from public.ai_calls c where c.at >= m0),
+    'revenue_month', round(coalesce((select sum(c.price) from public.owner_charges() c where c.at >= m0), 0) * public.owner_keep() / 100.0, 2),
+    'reports_table', to_regclass('public.problem_reports') is not null,
+    'errors_table', to_regclass('public.client_errors') is not null,
+    'server_now', now()) into r;
+  return r;
+end $$;
+
+-- 017's, the same (money stays whole)
+create or replace function public.owner_daily() returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  d0 timestamptz := public.owner_day0(); y0 timestamptz := public.owner_day0() - interval '1 day';
+  v_day date := (now() at time zone 'Asia/Bangkok')::date; got date; e jsonb := '{}'::jsonb; mo jsonb; cur jsonb;
+begin
+  insert into public.owner_daily_sent (day) values (v_day) on conflict do nothing returning owner_daily_sent.day into got;
+  delete from public.owner_daily_sent s where s.day < v_day - 60;
+  if got is null then return jsonb_build_object('ok', false); end if;
+  if to_regclass('public.client_errors') is not null then
+    execute $q$ select jsonb_build_object(
+        'errors', count(*) filter (where message not in ('ai report', 'problem report', 'unclean exit')),
+        'exits', count(*) filter (where message = 'unclean exit'))
+      from public.client_errors where at >= $1 and at < $2 $q$ into e using y0, d0;
+  end if;
+  mo := public.owner_money_of(1);
+  cur := mo -> 'months' -> 0;
+  return jsonb_build_object('ok', true, 'day', to_char(y0 at time zone 'Asia/Bangkok', 'YYYY-MM-DD'),
+    'accounts', (select count(*) from auth.users u where u.id not in (select public.owner_skip_ids())),
+    'new_accounts', (select count(*) from auth.users u where u.created_at >= y0 and u.created_at < d0 and u.id not in (select public.owner_skip_ids())),
+    'active', (select count(*) from (
+        select d.owner from public.docs d where d.updated_at >= y0 and d.updated_at < d0 and d.owner not in (select public.owner_skip_ids())
+        union select s.user_id from auth.sessions s
+          where greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at')) >= y0
+            and greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at')) < d0 and s.user_id not in (select public.owner_skip_ids())) x),
+    'reports', (select count(*) from public.owner_inbox(2) i where i.at >= y0 and i.at < d0),
+    'open', (select count(*) from public.owner_inbox(30) i where i.done_at is null),
+    'late', (select count(*) from public.owner_inbox(30) i where i.done_at is null and i.at < now() - interval '24 hours'),
+    'errors', coalesce((e ->> 'errors')::int, 0), 'exits', coalesce((e ->> 'exits')::int, 0), 'errors_table', e <> '{}'::jsonb,
+    'bought', (select count(*) from public.purchases pu where pu.env <> 'sandbox' and pu.first_at >= y0 and pu.first_at < d0),
+    'refunds', (select count(*) from public.purchases pu where pu.env <> 'sandbox' and pu.state = 'revoked' and pu.updated_at >= y0 and pu.updated_at < d0),
+    'ai_yday', round(coalesce((select sum(x.cost) from public.ai_calls x where x.at >= y0 and x.at < d0), 0) / 100.0, 2),
+    'net_month', cur -> 'net', 'ai_month', cur -> 'ai', 'fixed_month', cur -> 'fixed', 'profit_month', cur -> 'profit',
+    'payers', mo -> 'payers', 'mrr', mo -> 'mrr');
+end $$;
+
+-- 016's, without the left-out accounts (their rooms, homework, space and AI too)
+create or replace function public.owner_usage() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare d0 timestamptz := public.owner_day0(); r jsonb;
+begin
+  perform public.owner_gate();
+  with users as (select x.* from auth.users x where x.id not in (select public.owner_skip_ids())),
+  act as (
+    select d.owner as u, d.updated_at as t from public.docs d where d.updated_at >= d0 - interval '29 days' and d.owner not in (select public.owner_skip_ids())
+    union all
+    select s.user_id, greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at'))
+    from auth.sessions s where greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at')) >= d0 - interval '29 days' and s.user_id not in (select public.owner_skip_ids())
+  ),
+  seats as (select st.* from public.room_seats st left join public.shares sh on sh.id = 'room-' || st.code
+    where st.at > now() - interval '3 minutes' and (sh.owner is null or sh.owner not in (select public.owner_skip_ids()))),
+  rooms as (select sh.* from public.shares sh where sh.id like 'room-%' and sh.owner not in (select public.owner_skip_ids())),
+  hw as (select a.* from public.assignments a where a.owner not in (select public.owner_skip_ids())),
+  au as (select x.* from public.account_usage x where x.owner not in (select public.owner_skip_ids())),
+  calls as (select c.* from public.ai_calls c where c.owner not in (select public.owner_skip_ids()))
+  select jsonb_build_object(
+    'accounts', (select count(*) from users),
+    'confirmed', (select count(*) from users u where u.email_confirmed_at is not null),
+    'new_7', (select count(*) from users u where u.created_at >= d0 - interval '6 days'),
+    'new_30', (select count(*) from users u where u.created_at >= d0 - interval '29 days'),
+    'new_by_day', (select jsonb_agg(jsonb_build_object('day', to_char(g at time zone 'Asia/Bangkok', 'YYYY-MM-DD'),
+        'n', (select count(*) from users u where u.created_at >= g and u.created_at < g + interval '1 day')) order by g)
+      from generate_series(d0 - interval '13 days', d0, interval '1 day') g),
+    'active_1', (select count(distinct a.u) from act a where a.t >= d0),
+    'active_7', (select count(distinct a.u) from act a where a.t >= d0 - interval '6 days'),
+    'active_30', (select count(distinct a.u) from act a),
+    'plans', (select coalesce(jsonb_object_agg(p.plan, p.n), '{}'::jsonb) from (
+        select public.plan_of(u.id) as plan, count(*) as n from users u group by 1) p),
+    'rooms_now', (select count(distinct s.code) from seats s),
+    'learners_now', (select count(*) from seats s),
+    'rooms_new_7', (select count(*) from rooms s where s.created_at >= d0 - interval '6 days'),
+    'rooms_all', (select count(*) from rooms s),
+    'hw_7', (select count(*) from hw a where a.created_at >= d0 - interval '6 days'),
+    'hw_30', (select count(*) from hw a where a.created_at >= d0 - interval '29 days'),
+    'hw_open', (select count(*) from hw a where public.hw_taking(a.open, a.due, a.data)),
+    'subs_7', (select count(*) from public.submissions s join hw a on a.id = s.assignment where s.created_at >= d0 - interval '6 days'),
+    'teachers_hw_30', (select count(distinct a.owner) from hw a where a.created_at >= d0 - interval '29 days'),
+    'bytes', (select coalesce(sum(x.docs_bytes + x.file_bytes + x.hw_bytes), 0) from au x),
+    'bytes_files', (select coalesce(sum(x.file_bytes), 0) from au x),
+    'bytes_top', (select coalesce(jsonb_agg(t.b order by t.b desc), '[]'::jsonb) from (
+        select x.docs_bytes + x.file_bytes + x.hw_bytes as b from au x order by 1 desc limit 5) t),
+    'near_full', (select count(*) from au x
+        where public.quota_of(x.owner) > 0 and x.docs_bytes + x.file_bytes + x.hw_bytes >= 0.9 * public.quota_of(x.owner)),
+    'ai_calls_7', (select count(*) from calls c where c.at >= d0 - interval '6 days'),
+    'ai_users_7', (select count(distinct c.owner) from calls c where c.at >= d0 - interval '6 days'),
+    'server_now', now()) into r;
+  return r;
+end $$;
+
+-- 018's, without the left-out accounts
+create or replace function public.owner_behavior(p_weeks integer) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare w integer := greatest(1, least(coalesce(p_weeks, 4), 26)); d0 date := (now() at time zone 'Asia/Bangkok')::date;
+  since date; r jsonb;
+begin
+  perform public.owner_gate();
+  since := d0 - w * 7;
+  with u as (select * from public.usage_days x where x.day >= since and x.day < d0 and x.owner not in (select public.owner_skip_ids())),
+  users as (select x.* from auth.users x where x.id not in (select public.owner_skip_ids())),
+  nps as (select n.* from public.usage_nps n where n.owner not in (select public.owner_skip_ids())),
+  e as (select u.owner, u.day, k.key, (k.value #>> '{}')::int as n from u cross join lateral jsonb_each(u.ev) k),
+  people as (select count(distinct owner) as n from u),
+  fresh as (select x.id, x.created_at from users x where x.created_at >= now() - interval '90 days')
+  select jsonb_build_object(
+    'weeks', w, 'from', since, 'to', d0 - 1,
+    'senders', (select n from people),
+    'accounts', (select count(*) from users),
+    'features', coalesce((select jsonb_agg(t order by t.users desc, t.n desc) from (
+        select e.key, count(distinct e.owner) as users, sum(e.n) as n, max(l.label) as label
+        from e left join public.usage_labels l on l.id = substring(e.key from 3)
+        where e.key !~ '^(wall|perf|up):' group by e.key order by count(distinct e.owner) desc, sum(e.n) desc limit 60) t), '[]'::jsonb),
+    'walls', coalesce((select jsonb_agg(t order by t.users desc) from (
+        select substring(e.key from 6) as name, count(distinct e.owner) as users, sum(e.n) as n from e where e.key like 'wall:%' group by 1) t), '[]'::jsonb),
+    'input', coalesce((select jsonb_object_agg(t.k, t.users) from (
+        select substring(e.key from 4) as k, count(distinct e.owner) as users from e where e.key like 'up:%' group by 1) t), '{}'::jsonb),
+    'weekly', coalesce((select jsonb_agg(t order by t.wk) from (
+        select (u.day - ((u.day - since) % 7)) as wk, count(distinct u.owner) as users,
+          count(distinct u.owner) filter (where coalesce((u.ev ->> 'up:pen')::int, 0) + coalesce((u.ev ->> 'up:touch')::int, 0) + coalesce((u.ev ->> 'up:mouse')::int, 0) >= 20) as writers
+        from u group by 1) t), '[]'::jsonb),
+    'plans', coalesce((select jsonb_object_agg(t.plan, t.users) from (
+        select coalesce(u.meta ->> 'plan', '?') as plan, count(distinct u.owner) as users from u group by 1) t), '{}'::jsonb),
+    'os', coalesce((select jsonb_agg(t order by t.users desc) from (
+        select coalesce(nullif(split_part(u.meta ->> 'os', ' ', 1), ''), '?') as os, count(distinct u.owner) as users,
+          percentile_disc(0.5) within group (order by (u.meta ->> 'boot')::int) as boot50,
+          percentile_disc(0.9) within group (order by (u.meta ->> 'boot')::int) as boot90
+        from u group by 1) t), '[]'::jsonb),
+    'funnel', jsonb_build_object(
+        'signed', (select count(*) from fresh),
+        'notebook', (select count(*) from fresh f where exists (select 1 from public.docs d where d.owner = f.id and d.path ~ '^notebooks/[^/]+$' and coalesce(d.data ->> 'from', '') !~ '^(class|lecture)-' and coalesce(d.data ->> 'sample', '') <> '1')),
+        'pages10', (select count(*) from fresh f where (select count(*) from public.docs d where d.owner = f.id and d.path ~ '^pages/[^/]+$') >= 10),
+        'live', (select count(*) from fresh f where exists (select 1 from public.shares s where s.owner = f.id and s.id like 'room-%')),
+        'homework', (select count(*) from fresh f where exists (select 1 from public.assignments a where a.owner = f.id)),
+        'bought', (select count(*) from fresh f where exists (select 1 from public.purchases p where p.owner = f.id and p.env <> 'sandbox' and p.state not in ('pending', 'revoked')))),
+    'cohorts', coalesce((select jsonb_agg(t order by t.m) from (
+        select to_char(x.created_at at time zone 'Asia/Bangkok', 'YYYY-MM') as m, count(*) as n,
+          count(*) filter (where exists (select 1 from public.usage_days y where y.owner = x.id)) as senders,
+          count(*) filter (where exists (select 1 from public.usage_days y where y.owner = x.id and y.day between (x.created_at at time zone 'Asia/Bangkok')::date + 7 and (x.created_at at time zone 'Asia/Bangkok')::date + 30)) as m1,
+          count(*) filter (where exists (select 1 from public.usage_days y where y.owner = x.id and y.day between (x.created_at at time zone 'Asia/Bangkok')::date + 31 and (x.created_at at time zone 'Asia/Bangkok')::date + 60)) as m2,
+          count(*) filter (where exists (select 1 from public.usage_days y where y.owner = x.id and y.day between (x.created_at at time zone 'Asia/Bangkok')::date + 61 and (x.created_at at time zone 'Asia/Bangkok')::date + 90)) as m3,
+          count(*) filter (where x.created_at < now() - interval '31 days') as e1, count(*) filter (where x.created_at < now() - interval '61 days') as e2,
+          count(*) filter (where x.created_at < now() - interval '91 days') as e3
+        from users x where x.created_at >= date_trunc('month', now() at time zone 'Asia/Bangkok') - interval '5 months'
+        group by 1) t), '[]'::jsonb),
+    'nps', jsonb_build_object(
+        'n', (select count(*) from nps),
+        'promoters', (select count(*) from nps where score >= 9),
+        'passives', (select count(*) from nps where score between 7 and 8),
+        'detractors', (select count(*) from nps where score <= 6),
+        'recent', coalesce((select jsonb_agg(t order by t.at desc) from (
+            select n.score, n.why, n.at, public.plan_of(n.owner) as plan from nps n where n.why <> '' order by n.at desc limit 30) t), '[]'::jsonb)),
+    'server_now', now()) into r;
+  return r;
+end $$;
+
+-- 020's, without the left-out accounts
+create or replace function public.owner_cost(p_weeks integer) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare w integer := greatest(1, least(coalesce(p_weeks, 4), 26)); d0 date := (now() at time zone 'Asia/Bangkok')::date;
+  since date; r jsonb;
+begin
+  perform public.owner_gate();
+  since := d0 - w * 7;
+  with u as (select * from public.usage_days x where x.day >= since and x.day < d0 and x.owner not in (select public.owner_skip_ids())),
+  per as (select u.owner,
+      sum(coalesce((u.ev ->> 'perf:lv')::bigint, 0)) as lv, sum(coalesce((u.ev ->> 'perf:lvkb')::bigint, 0)) as lvkb,
+      sum(coalesce((u.ev ->> 'perf:lvr')::bigint, 0)) * 100 as lvr,
+      sum(coalesce((u.ev ->> 'perf:exp')::bigint, 0)) as ex, sum(coalesce((u.ev ->> 'perf:expkb')::bigint, 0)) as exkb
+    from u group by u.owner),
+  ink as (select coalesce(nullif(split_part(u.meta ->> 'os', ' ', 1), ''), '?') as os, u.owner,
+      coalesce((u.ev ->> 'perf:ink16')::bigint, 0) as b16, coalesce((u.ev ->> 'perf:ink33')::bigint, 0) as b33,
+      coalesce((u.ev ->> 'perf:ink50')::bigint, 0) as b50, coalesce((u.ev ->> 'perf:ink100')::bigint, 0) as b100,
+      coalesce((u.ev ->> 'perf:ink200')::bigint, 0) as b200, coalesce((u.ev ->> 'perf:ink999')::bigint, 0) as b999
+    from u),
+  sp as (select a.owner, a.docs_bytes + a.file_bytes + a.hw_bytes as b, public.plan_of(a.owner) as plan
+    from public.account_usage a where a.docs_bytes + a.file_bytes + a.hw_bytes > 0 and a.owner not in (select public.owner_skip_ids())),
+  ai as (select c.owner, sum(c.cost) as cost, count(*) as n from public.ai_calls c
+    where c.at >= (since::timestamp at time zone 'Asia/Bangkok') and c.at < (d0::timestamp at time zone 'Asia/Bangkok') and c.owner not in (select public.owner_skip_ids()) group by c.owner)
+  select jsonb_build_object(
+    'weeks', w, 'from', since, 'to', d0 - 1,
+    'ink', coalesce((select jsonb_agg(t order by t.n desc) from (
+        select i.os, count(distinct i.owner) filter (where i.b16 + i.b33 + i.b50 + i.b100 + i.b200 + i.b999 > 0) as users,
+          sum(i.b16 + i.b33 + i.b50 + i.b100 + i.b200 + i.b999) as n,
+          jsonb_build_array(sum(i.b16), sum(i.b33), sum(i.b50), sum(i.b100), sum(i.b200), sum(i.b999)) as b
+        from ink i group by i.os having sum(i.b16 + i.b33 + i.b50 + i.b100 + i.b200 + i.b999) > 0) t), '[]'::jsonb),
+    'live', (select jsonb_build_object('users', count(*), 'msgs', coalesce(sum(p.lv), 0), 'kb', coalesce(sum(p.lvkb), 0),
+        'kb50', percentile_disc(0.5) within group (order by p.lvkb), 'kb90', percentile_disc(0.9) within group (order by p.lvkb), 'kbmax', max(p.lvkb),
+        'rcv', coalesce(sum(p.lvr), 0), 'rcv90', percentile_disc(0.9) within group (order by p.lvr))
+      from per p where p.lv > 0),
+    'export', (select jsonb_build_object('users', count(*), 'files', coalesce(sum(p.ex), 0), 'kb', coalesce(sum(p.exkb), 0),
+        'kb90', percentile_disc(0.9) within group (order by p.exkb), 'kbmax', max(p.exkb))
+      from per p where p.ex > 0),
+    'space', (select jsonb_build_object('users', count(*), 'bytes', coalesce(sum(s.b), 0),
+        'b50', percentile_disc(0.5) within group (order by s.b), 'b90', percentile_disc(0.9) within group (order by s.b), 'bmax', max(s.b),
+        'plans', coalesce((select jsonb_object_agg(q.plan, jsonb_build_object('users', q.users, 'avg', q.avg)) from (
+            select s2.plan, count(*) as users, round(avg(s2.b)) as avg from sp s2 group by s2.plan) q), '{}'::jsonb))
+      from sp s),
+    'ai', (select jsonb_build_object('users', count(*), 'calls', coalesce(sum(a.n), 0), 'cost', coalesce(round(sum(a.cost)), 0),
+        'cost50', round(percentile_disc(0.5) within group (order by a.cost)), 'cost90', round(percentile_disc(0.9) within group (order by a.cost)),
+        'costmax', round(max(a.cost)))
+      from ai a),
+    'server_now', now()) into r;
+  return r;
+end $$;
+
+revoke all on function public.owner_skip_ids(), public.owner_summary(), public.owner_daily(), public.owner_usage(),
+  public.owner_behavior(integer), public.owner_cost(integer) from public, anon, authenticated;
+grant execute on function public.owner_summary(), public.owner_usage(), public.owner_behavior(integer), public.owner_cost(integer) to authenticated;
+grant execute on function public.owner_daily() to service_role;
 
 commit;
