@@ -1,6 +1,6 @@
 -- BURIN : ตั้งค่าฐานข้อมูล Supabase
 -- วางทั้งไฟล์นี้ใน SQL Editor ของโปรเจกต์ แล้วกด Run รันซ้ำได้ไม่เสียหาย และไม่ลบข้อมูลที่มีอยู่
--- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
+-- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql, 022_books.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
 -- ทุกส่วนรันในคราวเดียว ถ้าส่วนใดไม่สำเร็จ ฐานข้อมูลจะกลับเป็นเหมือนก่อนรัน
 
 begin;
@@ -3111,6 +3111,302 @@ end $$;
 revoke all on function public.owner_skip_ids(), public.owner_summary(), public.owner_daily(), public.owner_usage(),
   public.owner_behavior(integer), public.owner_cost(integer) from public, anon, authenticated;
 grant execute on function public.owner_summary(), public.owner_usage(), public.owner_behavior(integer), public.owner_cost(integer) to authenticated;
+grant execute on function public.owner_daily() to service_role;
+
+-- ======== 022_books.sql ========
+
+-- 022_books.sql: the money that really moved, the owner's split into buckets, the BURIN bank account, a list to tick
+-- each month and alerts that ask the owner to check again (task 4.5 session 2 part two, owner 14 Dec 2026). Builds on
+-- 016, 017 and 021. Safe to run again. Deletes nothing.
+--
+-- 017 works out the income from the purchases. This file keeps what the owner sees in the bank (owner_ledger): what a
+-- store paid out for the sales of a month, other income, costs paid, money moved from the personal account into the
+-- BURIN account, and money set aside into a bucket of the split (money_split: tax 15 system 25 development 15 reserve 10
+-- owner 35; the bucket owner is the owner's own pay). owner_books(month) gives the page all of it with the alerts:
+--   payout_missing  the sales of the month before last are not recorded as paid out, from the 12th
+--   payout_diff     a payout differs from 017's estimate by more than 15% and 100 baht, until the owner accepts it
+--   personal        money came into the personal account and was not moved into the BURIN account
+--   split           money in the BURIN account not split yet, with the amount of each bucket
+--   cost_due        a yearly or one-time cost of 017 (owner_costs) due within 14 days, not marked paid
+--   checks          last month's list not done, from the 10th
+--   tax             March (personal income tax of the year before) and September (half a year)
+--   ai_pool         the free AI of everyone used 80% of its pool this month
+--   loss            this month costs more than it brings (information only)
+-- The name of the account (money_account) is a word the owner sees (default BURIN, the name the owner gave the account
+-- 14 Dec 2026). No account number is in this file: setup.sql is published with the site.
+
+insert into public.burin_settings (key, value, note) values
+  ('money_split', '{"tax":15,"system":25,"dev":15,"reserve":10,"owner":35}', 'how the owner splits money that came in, percent (022_books.sql)'),
+  ('money_account', 'BURIN', 'the name of the BURIN bank account on admin.html, no account number (022_books.sql)')
+on conflict (key) do nothing;
+
+create table if not exists public.owner_ledger (
+  id uuid primary key default gen_random_uuid(),
+  day date not null,
+  kind text not null check (kind in ('payout', 'income', 'expense', 'move', 'aside')),
+  amount numeric(14, 2) not null check (amount > 0 and amount < 100000000),
+  account text not null default 'burin' check (account in ('burin', 'personal')),
+  source text not null default '' check (source in ('', 'apple', 'google', 'other')),
+  bucket text not null default '' check (bucket in ('', 'tax', 'system', 'dev', 'reserve', 'owner')),
+  for_month text not null default '' check (for_month ~ '^([0-9]{4}-(0[1-9]|1[0-2]))?$'),
+  cost_id uuid references public.owner_costs (id) on delete set null,
+  note text not null default '' check (char_length(note) <= 300),
+  created_at timestamptz not null default now(),
+  by uuid references auth.users (id) on delete set null
+);
+comment on table public.owner_ledger is 'money that really moved, typed in on admin.html (022_books.sql)';
+create index if not exists owner_ledger_day on public.owner_ledger (day);
+alter table public.owner_ledger enable row level security;
+revoke all on public.owner_ledger from anon, authenticated;
+
+-- ticked items: the monthly list of month (payout statement compare split costs), a payout accepted (diff), tax filed
+create table if not exists public.owner_checks (
+  month text not null check (month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'),
+  item text not null check (item in ('payout', 'statement', 'compare', 'split', 'costs', 'diff', 'tax')),
+  at timestamptz not null default now(),
+  by uuid references auth.users (id) on delete set null,
+  primary key (month, item)
+);
+alter table public.owner_checks enable row level security;
+revoke all on public.owner_checks from anon, authenticated;
+
+-- months 'YYYY-MM' of Thailand
+create or replace function public.owner_mnow() returns text
+language sql stable as $$ select to_char(now() at time zone 'Asia/Bangkok', 'YYYY-MM') $$;
+create or replace function public.owner_mshift(p_month text, k integer) returns text
+language sql immutable as $$ select to_char((p_month || '-01')::date + make_interval(months => k), 'YYYY-MM') $$;
+create or replace function public.owner_mstart(p_month text) returns timestamptz
+language sql immutable as $$ select (p_month || '-01')::timestamp at time zone 'Asia/Bangkok' $$;
+
+-- 017's estimate of one month after VAT and the store's share, in baht
+create or replace function public.owner_net_of(p_month text) returns numeric
+language sql stable security definer set search_path = public as $$
+  select round(coalesce(sum(c.price), 0) * public.owner_keep() / 100.0, 2) from public.owner_charges() c
+  where c.at >= public.owner_mstart(p_month) and c.at < public.owner_mstart(public.owner_mshift(p_month, 1));
+$$;
+
+-- the next day a yearly or one-time cost is paid (a monthly one is left out: a card pays it by itself)
+create or replace function public.owner_cost_next(c public.owner_costs) returns date
+language sql stable as $$
+  select case when c.every = 'once' then c.since
+    when c.every = 'year' then (select (c.since + make_interval(years => g))::date from generate_series(0, 100) g
+      where (c.since + make_interval(years => g))::date >= (now() at time zone 'Asia/Bangkok')::date - 7 order by g limit 1)
+    end
+$$;
+
+create or replace function public.owner_alerts() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare
+  mn text := public.owner_mnow(); dd integer := extract(day from now() at time zone 'Asia/Bangkok')::int;
+  today date := (now() at time zone 'Asia/Bangkok')::date;
+  a jsonb := '[]'::jsonb; m text; est numeric; got numeric; x numeric; sp jsonb; c public.owner_costs%rowtype; nx date; left_n integer; pool numeric; used numeric; pr numeric;
+begin
+  m := public.owner_mshift(mn, -2); est := public.owner_net_of(m);
+  if dd >= 12 and est >= 1 and not exists (select 1 from public.owner_ledger l where l.kind = 'payout' and l.for_month = m) then
+    a := a || jsonb_build_object('k', 'payout_missing', 'level', 'warn', 'month', m, 'est', est);
+  end if;
+  for m in select distinct l.for_month from public.owner_ledger l where l.kind = 'payout' and l.for_month >= public.owner_mshift(mn, -6) order by 1 loop
+    est := public.owner_net_of(m);
+    select sum(l.amount) into got from public.owner_ledger l where l.kind = 'payout' and l.for_month = m;
+    if abs(got - est) >= 100 and abs(got - est) > 0.15 * greatest(est, 1)
+       and not exists (select 1 from public.owner_checks k where k.month = m and k.item = 'diff') then
+      a := a || jsonb_build_object('k', 'payout_diff', 'level', 'warn', 'month', m, 'est', est, 'got', got);
+    end if;
+  end loop;
+  select coalesce(sum(l.amount) filter (where l.account = 'personal' and l.kind in ('payout', 'income')), 0)
+       - coalesce(sum(l.amount) filter (where l.kind = 'move'), 0) into x from public.owner_ledger l;
+  if x >= 1 then a := a || jsonb_build_object('k', 'personal', 'level', 'warn', 'amount', x); end if;
+  select coalesce(sum(l.amount) filter (where l.account = 'burin' and l.kind in ('payout', 'income')), 0)
+       + coalesce(sum(l.amount) filter (where l.kind = 'move'), 0)
+       - coalesce(sum(l.amount) filter (where l.kind = 'aside'), 0) into x from public.owner_ledger l;
+  if x >= 1 then
+    begin sp := public.burin_setting('money_split')::jsonb; exception when others then sp := '{}'::jsonb; end;
+    a := a || jsonb_build_object('k', 'split', 'level', 'warn', 'amount', x, 'parts', (select coalesce(jsonb_object_agg(e.key, round(x * (e.value #>> '{}')::numeric / 100, 2)), '{}'::jsonb)
+      from jsonb_each(coalesce(sp, '{}'::jsonb)) e where jsonb_typeof(e.value) = 'number'));
+  end if;
+  for c in select * from public.owner_costs k where k.every in ('year', 'once') and (k.until is null or k.until >= today) loop
+    nx := public.owner_cost_next(c);
+    if nx is not null and nx <= today + 14 and nx >= today - 7
+       and not exists (select 1 from public.owner_ledger l where l.cost_id = c.id and l.day >= nx - 30) then
+      a := a || jsonb_build_object('k', 'cost_due', 'level', 'warn', 'id', c.id, 'name', c.name, 'amount', c.amount, 'cur', c.cur, 'due', nx, 'days', nx - today);
+    end if;
+  end loop;
+  m := public.owner_mshift(mn, -1);
+  select 5 - count(*) into left_n from public.owner_checks k where k.month = m and k.item in ('payout', 'statement', 'compare', 'split', 'costs');
+  if dd >= 10 and left_n > 0 and (exists (select 1 from public.owner_ledger) or public.owner_net_of(m) > 0) then
+    a := a || jsonb_build_object('k', 'checks', 'level', 'warn', 'month', m, 'left', left_n);
+  end if;
+  if extract(month from now() at time zone 'Asia/Bangkok') in (3, 9) and not exists (select 1 from public.owner_checks k where k.month = mn and k.item = 'tax') then
+    a := a || jsonb_build_object('k', 'tax', 'level', 'warn', 'month', mn, 'half', extract(month from now() at time zone 'Asia/Bangkok') = 9);
+  end if;
+  pool := public.burin_num('ai_free_pool', 0);
+  select coalesce(sum(x2.cost), 0) into used from public.ai_calls x2 where not x2.paid and x2.at >= public.owner_month0();
+  if pool > 0 and used >= 0.8 * pool then a := a || jsonb_build_object('k', 'ai_pool', 'level', 'warn', 'pct', round(100 * used / pool)); end if;
+  pr := public.owner_net_of(mn) - round(coalesce((select sum(x3.cost) from public.ai_calls x3 where x3.at >= public.owner_month0()), 0) / 100.0, 2) - round(public.owner_fixed(public.owner_month0()), 2);
+  if pr < 0 then a := a || jsonb_build_object('k', 'loss', 'level', 'info', 'month', mn, 'profit', pr); end if;
+  return a;
+end $$;
+
+-- the books of one month (empty: this month): payout recorded and the estimate, the ledger, the buckets, the list,
+-- the settings and the alerts
+create or replace function public.owner_books(p_month text) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare mn text := public.owner_mnow(); m text := coalesce(nullif(p_month, ''), public.owner_mnow()); sp jsonb; r jsonb;
+begin
+  perform public.owner_gate();
+  if m !~ '^[0-9]{4}-(0[1-9]|1[0-2])$' or m > mn then m := mn; end if;
+  begin sp := public.burin_setting('money_split')::jsonb; exception when others then sp := '{}'::jsonb; end;
+  select jsonb_build_object('month', m, 'now', mn,
+    'split', coalesce(sp, '{}'::jsonb), 'account', coalesce(public.burin_setting('money_account'), ''),
+    'est', public.owner_net_of(m),
+    'payout', (select sum(l.amount) from public.owner_ledger l where l.kind = 'payout' and l.for_month = m),
+    'ledger', (select coalesce(jsonb_agg(to_jsonb(l) - 'by' order by l.day desc, l.created_at desc), '[]'::jsonb) from public.owner_ledger l
+        where to_char(l.day, 'YYYY-MM') = m or l.for_month = m),
+    'buckets', (select jsonb_build_object(
+        'burin', coalesce(sum(l.amount) filter (where l.account = 'burin' and l.kind in ('payout', 'income')), 0) + coalesce(sum(l.amount) filter (where l.kind = 'move'), 0)
+               - coalesce(sum(l.amount) filter (where l.account = 'burin' and l.kind = 'expense'), 0) - coalesce(sum(l.amount) filter (where l.kind = 'aside' and l.bucket = 'owner'), 0),
+        'tax', coalesce(sum(l.amount) filter (where l.kind = 'aside' and l.bucket = 'tax'), 0) - coalesce(sum(l.amount) filter (where l.kind = 'expense' and l.account = 'burin' and l.bucket = 'tax'), 0),
+        'system', coalesce(sum(l.amount) filter (where l.kind = 'aside' and l.bucket = 'system'), 0) - coalesce(sum(l.amount) filter (where l.kind = 'expense' and l.account = 'burin' and l.bucket in ('system', '')), 0),
+        'dev', coalesce(sum(l.amount) filter (where l.kind = 'aside' and l.bucket = 'dev'), 0) - coalesce(sum(l.amount) filter (where l.kind = 'expense' and l.account = 'burin' and l.bucket = 'dev'), 0),
+        'reserve', coalesce(sum(l.amount) filter (where l.kind = 'aside' and l.bucket = 'reserve'), 0) - coalesce(sum(l.amount) filter (where l.kind = 'expense' and l.account = 'burin' and l.bucket = 'reserve'), 0),
+        'owner', coalesce(sum(l.amount) filter (where l.kind = 'aside' and l.bucket = 'owner'), 0)) from public.owner_ledger l),
+    'checks', (select coalesce(jsonb_object_agg(k.item, k.at), '{}'::jsonb) from public.owner_checks k where k.month = m),
+    'alerts', public.owner_alerts(),
+    'server_now', now()) into r;
+  return r;
+end $$;
+
+-- write one thing. p_what: ledger (id and drop: take a line away), pay (a cost of 017 paid: { id, amount, day, account }),
+-- check ({ month, item, done }), settings ({ split, account }). Answers { ok, id } or { ok: false, why }
+create or replace function public.owner_books_save(p_what text, p_row jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare r jsonb := coalesce(p_row, '{}'::jsonb); i uuid; c public.owner_costs%rowtype; today date := (now() at time zone 'Asia/Bangkok')::date;
+  sp jsonb; tot numeric := 0; e record; k text;
+begin
+  perform public.owner_gate();
+  if coalesce(r ->> 'id', '') ~ '^[0-9a-f-]{36}$' then i := (r ->> 'id')::uuid; end if;
+  if p_what = 'ledger' and i is not null then
+    delete from public.owner_ledger where id = i and coalesce((r ->> 'drop')::boolean, false);
+    if not found then return jsonb_build_object('ok', false, 'why', 'none'); end if;
+  elsif p_what = 'ledger' then
+    k := r ->> 'kind';
+    if k is null or k not in ('payout', 'income', 'expense', 'move', 'aside') or coalesce(r ->> 'amount', '') !~ '^[0-9]{1,8}(\.[0-9]{1,2})?$' or (r ->> 'amount')::numeric <= 0 then
+      return jsonb_build_object('ok', false, 'why', 'fields'); end if;
+    if k = 'aside' and coalesce(r ->> 'bucket', '') not in ('tax', 'system', 'dev', 'reserve', 'owner') then return jsonb_build_object('ok', false, 'why', 'bucket'); end if;
+    if k = 'payout' and coalesce(r ->> 'for_month', '') !~ '^[0-9]{4}-(0[1-9]|1[0-2])$' then return jsonb_build_object('ok', false, 'why', 'month'); end if;
+    if coalesce(r ->> 'account', 'burin') not in ('burin', 'personal') or coalesce(r ->> 'source', '') not in ('', 'apple', 'google', 'other')
+       or coalesce(r ->> 'bucket', '') not in ('', 'tax', 'system', 'dev', 'reserve', 'owner') or coalesce(r ->> 'day', '') !~ '^([0-9]{4}-[0-9]{2}-[0-9]{2})?$' then
+      return jsonb_build_object('ok', false, 'why', 'fields'); end if;
+    insert into public.owner_ledger (day, kind, amount, account, source, bucket, for_month, note, by)
+    values (coalesce(nullif(r ->> 'day', '')::date, today), k, (r ->> 'amount')::numeric,
+      case when k in ('move', 'aside') then 'burin' else coalesce(nullif(r ->> 'account', ''), 'burin') end,
+      case when k = 'payout' then coalesce(r ->> 'source', '') else '' end,
+      case when k in ('aside', 'expense') then coalesce(r ->> 'bucket', '') else '' end,
+      case when k = 'payout' then r ->> 'for_month' else '' end, left(coalesce(r ->> 'note', ''), 300), auth.uid()) returning id into i;
+  elsif p_what = 'pay' then
+    select * into c from public.owner_costs where id = i;
+    if not found then return jsonb_build_object('ok', false, 'why', 'none'); end if;
+    insert into public.owner_ledger (day, kind, amount, account, bucket, cost_id, note, by)
+    values (today, 'expense', case when coalesce(r ->> 'amount', '') ~ '^[0-9]{1,8}(\.[0-9]{1,2})?$' and (r ->> 'amount')::numeric > 0 then (r ->> 'amount')::numeric
+        else round(c.amount * case when c.cur = 'USD' then public.owner_rate('owner_usd_thb', 3400) / 100 else 1 end, 2) end,
+      case when r ->> 'account' = 'personal' then 'personal' else 'burin' end, 'system', c.id, left(c.name, 300), auth.uid()) returning id into i;
+  elsif p_what = 'check' then
+    if coalesce(r ->> 'month', '') !~ '^[0-9]{4}-(0[1-9]|1[0-2])$' or coalesce(r ->> 'item', '') not in ('payout', 'statement', 'compare', 'split', 'costs', 'diff', 'tax') then
+      return jsonb_build_object('ok', false, 'why', 'fields'); end if;
+    if coalesce((r ->> 'done')::boolean, true) then
+      insert into public.owner_checks (month, item, by) values (r ->> 'month', r ->> 'item', auth.uid()) on conflict (month, item) do nothing;
+    else
+      delete from public.owner_checks where month = r ->> 'month' and item = r ->> 'item';
+    end if;
+  elsif p_what = 'settings' then
+    if r ? 'split' then
+      sp := r -> 'split';
+      if jsonb_typeof(sp) <> 'object' then return jsonb_build_object('ok', false, 'why', 'split'); end if;
+      for e in select * from jsonb_each(sp) loop
+        if e.key not in ('tax', 'system', 'dev', 'reserve', 'owner') or jsonb_typeof(e.value) <> 'number' or (e.value #>> '{}')::numeric < 0 then return jsonb_build_object('ok', false, 'why', 'split'); end if;
+        tot := tot + (e.value #>> '{}')::numeric;
+      end loop;
+      if tot <> 100 then return jsonb_build_object('ok', false, 'why', 'split100'); end if;
+      update public.burin_settings set value = sp::text where key = 'money_split';
+    end if;
+    if r ? 'account' then
+      if char_length(coalesce(r ->> 'account', '')) > 80 then return jsonb_build_object('ok', false, 'why', 'account'); end if;
+      update public.burin_settings set value = btrim(r ->> 'account') where key = 'money_account';
+    end if;
+  else
+    return jsonb_build_object('ok', false, 'why', 'what');
+  end if;
+  return jsonb_build_object('ok', true, 'id', i);
+end $$;
+
+-- 021's summary with the alerts to check (money_alerts: those of level warn)
+create or replace function public.owner_summary() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare d0 timestamptz := public.owner_day0(); m0 timestamptz := public.owner_month0(); r jsonb;
+begin
+  perform public.owner_gate();
+  select jsonb_build_object(
+    'open', (select count(*) from public.owner_inbox(30) i where i.done_at is null),
+    'late', (select count(*) from public.owner_inbox(30) i where i.done_at is null and i.at < now() - interval '24 hours'),
+    'users_today', (select count(*) from (
+        select d.owner as u from public.docs d where d.updated_at >= d0 and d.owner not in (select public.owner_skip_ids())
+        union select s.user_id from auth.sessions s
+          where greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at')) >= d0 and s.user_id not in (select public.owner_skip_ids())) x),
+    'accounts', (select count(*) from auth.users u where u.id not in (select public.owner_skip_ids())),
+    'new_today', (select count(*) from auth.users u where u.created_at >= d0 and u.id not in (select public.owner_skip_ids())),
+    'skipped', (select count(*) from auth.users u where u.id in (select public.owner_skip_ids())),
+    'ai_month', (select coalesce(sum(c.cost), 0) from public.ai_calls c where c.at >= m0),
+    'ai_calls_month', (select count(*) from public.ai_calls c where c.at >= m0),
+    'revenue_month', round(coalesce((select sum(c.price) from public.owner_charges() c where c.at >= m0), 0) * public.owner_keep() / 100.0, 2),
+    'money_alerts', (select count(*) from jsonb_array_elements(public.owner_alerts()) x where x ->> 'level' = 'warn'),
+    'reports_table', to_regclass('public.problem_reports') is not null,
+    'errors_table', to_regclass('public.client_errors') is not null,
+    'server_now', now()) into r;
+  return r;
+end $$;
+
+-- 021's morning e-mail with the alerts of level warn
+create or replace function public.owner_daily() returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  d0 timestamptz := public.owner_day0(); y0 timestamptz := public.owner_day0() - interval '1 day';
+  v_day date := (now() at time zone 'Asia/Bangkok')::date; got date; e jsonb := '{}'::jsonb; mo jsonb; cur jsonb;
+begin
+  insert into public.owner_daily_sent (day) values (v_day) on conflict do nothing returning owner_daily_sent.day into got;
+  delete from public.owner_daily_sent s where s.day < v_day - 60;
+  if got is null then return jsonb_build_object('ok', false); end if;
+  if to_regclass('public.client_errors') is not null then
+    execute $q$ select jsonb_build_object(
+        'errors', count(*) filter (where message not in ('ai report', 'problem report', 'unclean exit')),
+        'exits', count(*) filter (where message = 'unclean exit'))
+      from public.client_errors where at >= $1 and at < $2 $q$ into e using y0, d0;
+  end if;
+  mo := public.owner_money_of(1);
+  cur := mo -> 'months' -> 0;
+  return jsonb_build_object('ok', true, 'day', to_char(y0 at time zone 'Asia/Bangkok', 'YYYY-MM-DD'),
+    'accounts', (select count(*) from auth.users u where u.id not in (select public.owner_skip_ids())),
+    'new_accounts', (select count(*) from auth.users u where u.created_at >= y0 and u.created_at < d0 and u.id not in (select public.owner_skip_ids())),
+    'active', (select count(*) from (
+        select d.owner from public.docs d where d.updated_at >= y0 and d.updated_at < d0 and d.owner not in (select public.owner_skip_ids())
+        union select s.user_id from auth.sessions s
+          where greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at')) >= y0
+            and greatest(s.created_at, s.updated_at, public.ts_or_null(to_jsonb(s) ->> 'refreshed_at')) < d0 and s.user_id not in (select public.owner_skip_ids())) x),
+    'reports', (select count(*) from public.owner_inbox(2) i where i.at >= y0 and i.at < d0),
+    'open', (select count(*) from public.owner_inbox(30) i where i.done_at is null),
+    'late', (select count(*) from public.owner_inbox(30) i where i.done_at is null and i.at < now() - interval '24 hours'),
+    'errors', coalesce((e ->> 'errors')::int, 0), 'exits', coalesce((e ->> 'exits')::int, 0), 'errors_table', e <> '{}'::jsonb,
+    'bought', (select count(*) from public.purchases pu where pu.env <> 'sandbox' and pu.first_at >= y0 and pu.first_at < d0),
+    'refunds', (select count(*) from public.purchases pu where pu.env <> 'sandbox' and pu.state = 'revoked' and pu.updated_at >= y0 and pu.updated_at < d0),
+    'ai_yday', round(coalesce((select sum(x.cost) from public.ai_calls x where x.at >= y0 and x.at < d0), 0) / 100.0, 2),
+    'net_month', cur -> 'net', 'ai_month', cur -> 'ai', 'fixed_month', cur -> 'fixed', 'profit_month', cur -> 'profit',
+    'payers', mo -> 'payers', 'mrr', mo -> 'mrr',
+    'alerts', (select coalesce(jsonb_agg(x), '[]'::jsonb) from jsonb_array_elements(public.owner_alerts()) x where x ->> 'level' = 'warn'));
+end $$;
+
+revoke all on function public.owner_mnow(), public.owner_mshift(text, integer), public.owner_mstart(text), public.owner_net_of(text),
+  public.owner_cost_next(public.owner_costs), public.owner_alerts(), public.owner_books(text), public.owner_books_save(text, jsonb),
+  public.owner_summary(), public.owner_daily() from public, anon, authenticated;
+grant execute on function public.owner_books(text), public.owner_books_save(text, jsonb), public.owner_summary() to authenticated;
 grant execute on function public.owner_daily() to service_role;
 
 commit;
