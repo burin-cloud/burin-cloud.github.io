@@ -1,6 +1,6 @@
 -- BURIN : ตั้งค่าฐานข้อมูล Supabase
 -- วางทั้งไฟล์นี้ใน SQL Editor ของโปรเจกต์ แล้วกด Run รันซ้ำได้ไม่เสียหาย และไม่ลบข้อมูลที่มีอยู่
--- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql, 022_books.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
+-- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql, 022_books.sql, 023_platform.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
 -- ทุกส่วนรันในคราวเดียว ถ้าส่วนใดไม่สำเร็จ ฐานข้อมูลจะกลับเป็นเหมือนก่อนรัน
 
 begin;
@@ -3408,5 +3408,162 @@ revoke all on function public.owner_mnow(), public.owner_mshift(text, integer), 
   public.owner_summary(), public.owner_daily() from public, anon, authenticated;
 grant execute on function public.owner_books(text), public.owner_books_save(text, jsonb), public.owner_summary() to authenticated;
 grant execute on function public.owner_daily() to service_role;
+
+-- ======== 023_platform.sql ========
+
+-- 023_platform.sql: iOS or Android, apart (owner asked 14 Dec 2026: "to find where a problem comes from")
+-- Rerunnable, deletes nothing. Needs 016 to 022.
+-- * owner_charges_s(): owner_charges() of 017 with the store of each charge (owner_charges keeps its shape: callers)
+-- * owner_net_store(month, store): what one store should pay for the sales of one month
+-- * owner_alerts() of 022 again: a missing or different payout is told per store (App Store, Google Play)
+-- * owner_platform(days): through owner_gate, numbers only, per group ios (iPad iPhone), android, other (computers):
+--   accounts that used the app and of them the installed app, the opening time, errors and exits of the app and the
+--   most common error, reports, and this month's money per store. The owner's own and test accounts (021) are left
+--   out of the people; money counts all, as everywhere.
+
+-- which group a device string is in (errDevice() of the app: "iPad 18.2 Safari 18 ...", "Android 14 Chrome 131 ...")
+create or replace function public.owner_os_group(p text) returns text
+language sql immutable as $$
+  select case when coalesce(p, '') ~* '^(ipad|iphone|ipod)' then 'ios' when coalesce(p, '') ~* '^android' then 'android' else 'other' end;
+$$;
+
+create or replace function public.owner_charges_s()
+returns table (store text, product text, kind text, plan text, months integer, price integer, at timestamptz, owner uuid)
+language sql stable security definer set search_path = public as $$
+  with p as (
+    select pu.store, pu.owner, pu.product, s.kind, s.plan, s.months, s.price,
+      pu.first_at + make_interval(days => coalesce(s.trial_days, 0)) as anchor,
+      least(coalesce(pu.until, 'infinity'::timestamptz), now(),
+        case when pu.state = 'replaced' then pu.updated_at else 'infinity'::timestamptz end) as stop
+    from public.purchases pu join public.store_products s on s.product = pu.product
+    where pu.env <> 'sandbox' and pu.state not in ('revoked', 'pending') and s.price is not null
+  )
+  select p.store, p.product, p.kind, p.plan, p.months, p.price, p.anchor + make_interval(months => g * coalesce(p.months, 0)), p.owner
+  from p cross join lateral generate_series(0, case when coalesce(p.months, 0) <= 0 then 0
+      else greatest(0, ceil(extract(epoch from (p.stop - p.anchor)) / 86400.0 / 28 / p.months)::int) end) g
+  where p.anchor + make_interval(months => g * coalesce(p.months, 0)) < p.stop;
+$$;
+
+create or replace function public.owner_net_store(p_month text, p_store text) returns numeric
+language sql stable security definer set search_path = public as $$
+  select round(coalesce(sum(c.price), 0) * public.owner_keep() / 100.0, 2) from public.owner_charges_s() c
+  where c.store = p_store and c.at >= public.owner_mstart(p_month) and c.at < public.owner_mstart(public.owner_mshift(p_month, 1));
+$$;
+
+create or replace function public.owner_alerts() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare
+  mn text := public.owner_mnow(); dd integer := extract(day from now() at time zone 'Asia/Bangkok')::int;
+  today date := (now() at time zone 'Asia/Bangkok')::date;
+  a jsonb := '[]'::jsonb; m text; est numeric; got numeric; x numeric; sp jsonb; c public.owner_costs%rowtype; nx date; left_n integer; pool numeric; used numeric; pr numeric; st text;
+begin
+  -- each store on its own (023): Apple and Google pay apart, so a missing or wrong payout says which store
+  m := public.owner_mshift(mn, -2);
+  foreach st in array array['apple', 'google'] loop
+    est := public.owner_net_store(m, st);
+    if dd >= 12 and est >= 1 and not exists (select 1 from public.owner_ledger l where l.kind = 'payout' and l.for_month = m and l.source = st) then
+      a := a || jsonb_build_object('k', 'payout_missing', 'level', 'warn', 'month', m, 'est', est, 'store', st);
+    end if;
+  end loop;
+  for m, st in select distinct l.for_month, l.source from public.owner_ledger l
+      where l.kind = 'payout' and l.source in ('apple', 'google') and l.for_month >= public.owner_mshift(mn, -6) order by 1, 2 loop
+    est := public.owner_net_store(m, st);
+    select sum(l.amount) into got from public.owner_ledger l where l.kind = 'payout' and l.for_month = m and l.source = st;
+    if abs(got - est) >= 100 and abs(got - est) > 0.15 * greatest(est, 1)
+       and not exists (select 1 from public.owner_checks k where k.month = m and k.item = 'diff') then
+      a := a || jsonb_build_object('k', 'payout_diff', 'level', 'warn', 'month', m, 'est', est, 'got', got, 'store', st);
+    end if;
+  end loop;
+  select coalesce(sum(l.amount) filter (where l.account = 'personal' and l.kind in ('payout', 'income')), 0)
+       - coalesce(sum(l.amount) filter (where l.kind = 'move'), 0) into x from public.owner_ledger l;
+  if x >= 1 then a := a || jsonb_build_object('k', 'personal', 'level', 'warn', 'amount', x); end if;
+  select coalesce(sum(l.amount) filter (where l.account = 'burin' and l.kind in ('payout', 'income')), 0)
+       + coalesce(sum(l.amount) filter (where l.kind = 'move'), 0)
+       - coalesce(sum(l.amount) filter (where l.kind = 'aside'), 0) into x from public.owner_ledger l;
+  if x >= 1 then
+    begin sp := public.burin_setting('money_split')::jsonb; exception when others then sp := '{}'::jsonb; end;
+    a := a || jsonb_build_object('k', 'split', 'level', 'warn', 'amount', x, 'parts', (select coalesce(jsonb_object_agg(e.key, round(x * (e.value #>> '{}')::numeric / 100, 2)), '{}'::jsonb)
+      from jsonb_each(coalesce(sp, '{}'::jsonb)) e where jsonb_typeof(e.value) = 'number'));
+  end if;
+  for c in select * from public.owner_costs k where k.every in ('year', 'once') and (k.until is null or k.until >= today) loop
+    nx := public.owner_cost_next(c);
+    if nx is not null and nx <= today + 14 and nx >= today - 7
+       and not exists (select 1 from public.owner_ledger l where l.cost_id = c.id and l.day >= nx - 30) then
+      a := a || jsonb_build_object('k', 'cost_due', 'level', 'warn', 'id', c.id, 'name', c.name, 'amount', c.amount, 'cur', c.cur, 'due', nx, 'days', nx - today);
+    end if;
+  end loop;
+  m := public.owner_mshift(mn, -1);
+  select 5 - count(*) into left_n from public.owner_checks k where k.month = m and k.item in ('payout', 'statement', 'compare', 'split', 'costs');
+  if dd >= 10 and left_n > 0 and (exists (select 1 from public.owner_ledger) or public.owner_net_of(m) > 0) then
+    a := a || jsonb_build_object('k', 'checks', 'level', 'warn', 'month', m, 'left', left_n);
+  end if;
+  if extract(month from now() at time zone 'Asia/Bangkok') in (3, 9) and not exists (select 1 from public.owner_checks k where k.month = mn and k.item = 'tax') then
+    a := a || jsonb_build_object('k', 'tax', 'level', 'warn', 'month', mn, 'half', extract(month from now() at time zone 'Asia/Bangkok') = 9);
+  end if;
+  pool := public.burin_num('ai_free_pool', 0);
+  select coalesce(sum(x2.cost), 0) into used from public.ai_calls x2 where not x2.paid and x2.at >= public.owner_month0();
+  if pool > 0 and used >= 0.8 * pool then a := a || jsonb_build_object('k', 'ai_pool', 'level', 'warn', 'pct', round(100 * used / pool)); end if;
+  pr := public.owner_net_of(mn) - round(coalesce((select sum(x3.cost) from public.ai_calls x3 where x3.at >= public.owner_month0()), 0) / 100.0, 2) - round(public.owner_fixed(public.owner_month0()), 2);
+  if pr < 0 then a := a || jsonb_build_object('k', 'loss', 'level', 'info', 'month', mn, 'profit', pr); end if;
+  return a;
+end $$;
+
+create or replace function public.owner_platform(p_days integer) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare
+  n integer := greatest(1, least(coalesce(p_days, 7), 90));
+  d0 timestamptz := now() - make_interval(days => n);
+  day0 date := (now() at time zone 'Asia/Bangkok')::date - (n - 1);
+  m0 timestamptz := public.owner_month0(); k numeric := public.owner_keep();
+  g text; r jsonb := '{}'::jsonb; err jsonb := '{}'::jsonb; rep jsonb := '{}'::jsonb; ce boolean; pr boolean;
+begin
+  perform public.owner_gate();
+  ce := to_regclass('public.client_errors') is not null; pr := to_regclass('public.problem_reports') is not null;
+  if ce then
+    execute $q$
+      with e as (select public.owner_os_group(x.device) as g, x.message, x.device from public.client_errors x where x.at >= $1),
+      t as (select e.g, count(*) filter (where e.message not in ('ai report', 'problem report', 'unclean exit')) as errors,
+          count(*) filter (where e.message = 'unclean exit') as exits,
+          count(distinct e.device) filter (where e.message not in ('ai report', 'problem report')) as devices,
+          count(*) filter (where e.message in ('ai report', 'problem report')) as reports from e group by e.g),
+      tops as (select distinct on (e.g) e.g, left(e.message, 160) as top, count(*) as top_n from e
+          where e.message not in ('ai report', 'problem report', 'unclean exit') group by e.g, left(e.message, 160) order by e.g, count(*) desc)
+      select coalesce(jsonb_object_agg(t.g, jsonb_build_object('errors', t.errors, 'exits', t.exits, 'devices', t.devices, 'top', tops.top,
+          'top_n', coalesce(tops.top_n, 0), 'reports', t.reports)), '{}'::jsonb)
+      from t left join tops on tops.g = t.g
+    $q$ into err using d0;
+  end if;
+  if pr then
+    execute $q$
+      select coalesce(jsonb_object_agg(g, n), '{}'::jsonb) from (select public.owner_os_group(p.device) as g, count(*) as n
+        from public.problem_reports p where p.at >= $1 group by 1) t
+    $q$ into rep using d0;
+  end if;
+  foreach g in array array['ios', 'android', 'other'] loop
+    r := r || jsonb_build_object(g, jsonb_build_object(
+      'users', (select count(distinct u.owner) from public.usage_days u where u.day >= day0 and public.owner_os_group(u.meta ->> 'os') = g
+          and u.owner not in (select public.owner_skip_ids())),
+      'app_users', (select count(distinct u.owner) from public.usage_days u where u.day >= day0 and public.owner_os_group(u.meta ->> 'os') = g
+          and u.meta ->> 'home' = 'app' and u.owner not in (select public.owner_skip_ids())),
+      'boot50', (select percentile_disc(0.5) within group (order by (u.meta ->> 'boot')::int) from public.usage_days u
+          where u.day >= day0 and public.owner_os_group(u.meta ->> 'os') = g and u.meta ->> 'boot' is not null and u.owner not in (select public.owner_skip_ids())),
+      'errors', coalesce((err -> g ->> 'errors')::int, 0), 'exits', coalesce((err -> g ->> 'exits')::int, 0),
+      'devices', coalesce((err -> g ->> 'devices')::int, 0), 'top', err -> g -> 'top', 'top_n', coalesce((err -> g ->> 'top_n')::int, 0),
+      'reports', coalesce((rep ->> g)::int, 0) + coalesce((err -> g ->> 'reports')::int, 0)));
+  end loop;
+  foreach g in array array['apple', 'google'] loop
+    r := jsonb_set(r, array[case g when 'apple' then 'ios' else 'android' end], (r -> case g when 'apple' then 'ios' else 'android' end) || jsonb_build_object(
+      'store', g,
+      'net_month', (select round(coalesce(sum(c.price), 0) * k / 100.0, 2) from public.owner_charges_s() c where c.store = g and c.at >= m0),
+      'sales_month', (select count(*) from public.purchases p where p.store = g and p.env <> 'sandbox' and p.state not in ('revoked', 'pending') and p.first_at >= m0),
+      'payers', (select count(distinct p.owner) from public.purchases p where p.store = g and p.env <> 'sandbox' and public.purchase_live(p)),
+      'refunds_month', (select count(*) from public.purchases p where p.store = g and p.env <> 'sandbox' and p.state = 'revoked' and p.updated_at >= m0)));
+  end loop;
+  return jsonb_build_object('days', n, 'errors_table', ce, 'reports_table', pr, 'groups', r, 'server_now', now());
+end $$;
+
+revoke all on function public.owner_os_group(text), public.owner_charges_s(), public.owner_net_store(text, text),
+  public.owner_alerts(), public.owner_platform(integer) from public, anon, authenticated;
+grant execute on function public.owner_platform(integer) to authenticated;
 
 commit;
