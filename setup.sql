@@ -1,6 +1,6 @@
 -- BURIN : ตั้งค่าฐานข้อมูล Supabase
 -- วางทั้งไฟล์นี้ใน SQL Editor ของโปรเจกต์ แล้วกด Run รันซ้ำได้ไม่เสียหาย และไม่ลบข้อมูลที่มีอยู่
--- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql, 022_books.sql, 023_platform.sql, 024_dev_errors.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
+-- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql, 022_books.sql, 023_platform.sql, 024_dev_errors.sql, 025_dev_exits.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
 -- ทุกส่วนรันในคราวเดียว ถ้าส่วนใดไม่สำเร็จ ฐานข้อมูลจะกลับเป็นเหมือนก่อนรัน
 
 begin;
@@ -3633,5 +3633,78 @@ end $$;
 
 revoke all on function public.dev_key_off(), public.dev_key_new(), public.dev_errors(integer) from public, anon, authenticated;
 grant execute on function public.dev_errors(integer) to anon;
+
+-- ======== 025_dev_exits.sql ========
+
+-- 025_dev_exits.sql: what kind of unclean exits there are, for the weekly round (task 5.3)
+-- Rerunnable, deletes nothing. Needs 024.
+-- * dev_errors gives exits by screen only, so a page the system ended looks the same as an app the person swiped away.
+--   dev_exits(days) reads the same 'unclean exit' rows and adds what tells them apart: how long until the app was
+--   opened again, end= from the iPad app, app, home or browser, the device group, pdf or not, and the ranges of
+--   minutes open, pages opened, canvas memory and seconds idle. It reads, nothing else.
+-- * The same key as dev_errors (X-Burin-Dev-Key) and the same grants.
+-- * The place column is text anyone can send. No part of it comes out: every field is read with a strict pattern
+--   (a number of at most five digits, or a word of a fixed list), and so is the version. How to read the values:
+--   docs/error_rounds.md
+
+do $$ begin
+  if to_regclass('public.dev_keys') is null then raise exception 'BURIN: run 024_dev_errors.sql first'; end if;
+end $$;
+
+create or replace function public.dev_exits(p_days integer) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare k text := coalesce(nullif(current_setting('request.headers', true), '')::json ->> 'x-burin-dev-key', '');
+  n integer := greatest(1, least(coalesce(p_days, 7), 90)); r jsonb; grp text;
+begin
+  if not exists (select 1 from public.dev_keys d where d.off is null and d.hash = encode(sha256(convert_to(k, 'UTF8')), 'hex')) then
+    raise exception 'BURIN_DEV';
+  end if;
+  if to_regclass('public.client_errors') is null then return jsonb_build_object('table', false); end if;
+  /* the device group of 023 when it is there, the same rule here when it is not */
+  grp := case when to_regprocedure('public.owner_os_group(text)') is not null then 'public.owner_os_group(x.device)'
+    else $g$case when coalesce(x.device, '') ~* '^(ipad|iphone|ipod)' then 'ios' when coalesce(x.device, '') ~* '^android' then 'android' else 'other' end$g$ end;
+  execute format($q$
+    with p as (
+      select x.at, (x.at at time zone 'Asia/Bangkok')::date as day, %s as device,
+        substring(x.version from '^(\d{8}-[0-9a-f]{7,8})$') as version,
+        substring(x.place from '(?:^| )was=(\d{8}-[0-9a-f]{7,8})(?= |$)') as was,
+        substring(x.place from '(?:^| )w=(own|student|live-student|live-teacher|class|lecture|hw|term|mywork|audience|roomscreen|loading)(?= |$)') as screen,
+        substring(x.place from '(?:^| )(app|home|browser)(?= |$)') as how,
+        substring(x.place from '(?:^| )end=(page\d{1,2}|active|inactive|background|closed)(?= |$)') as ended,
+        substring(x.place from '(?:^| )gap=(\d{1,5})[smh](?= |$)')::bigint
+          * case substring(x.place from '(?:^| )gap=\d{1,5}([smh])(?= |$)') when 's' then 1 when 'm' then 60 when 'h' then 3600 end as gap_s,
+        substring(x.place from '(?:^| )pdf=(\d{1,5})(?= |$)')::integer as pdfs,
+        substring(x.place from '(?:^| )up=(\d{1,5})m(?= |$)')::integer as up_m,
+        substring(x.place from '(?:^| )opens=(\d{1,5})(?= |$)')::integer as opens,
+        substring(x.place from '(?:^| )cv=(\d{1,5})MB(?= |$)')::integer as cv_mb,
+        substring(x.place from '(?:^| )idle=(\d{1,5})s(?= |$)')::integer as idle_s
+      from public.client_errors x
+      where x.message = 'unclean exit' and x.at >= now() - make_interval(days => $1)
+    ), v as (
+      select d.dim, d.val, count(*) as n from p cross join lateral (values
+        ('gap', case when gap_s is null then 'unknown' when gap_s < 30 then 'under_30s' when gap_s < 300 then 'under_5m' when gap_s < 3600 then 'under_1h' else 'longer' end),
+        ('end', case when ended is null then 'none' when ended like 'page%%' then 'page' else ended end),
+        ('how', coalesce(how, 'unknown')),
+        ('device', device),
+        ('screen', coalesce(screen, 'unknown')),
+        ('pdf', case when pdfs is null then 'unknown' when pdfs > 0 then 'with' else 'without' end),
+        ('up', case when up_m is null then 'unknown' when up_m < 5 then 'under_5m' when up_m < 30 then '5m_to_29m' when up_m < 120 then '30m_to_2h' else '2h_or_more' end),
+        ('opens', case when opens is null then 'unknown' when opens <= 2 then '0_to_2' when opens <= 10 then '3_to_10' when opens <= 30 then '11_to_30' else 'over_30' end),
+        ('cv', case when cv_mb is null then 'unknown' when cv_mb < 50 then 'under_50mb' when cv_mb < 200 then '50_to_199mb' when cv_mb < 500 then '200_to_499mb' else '500mb_or_more' end),
+        ('idle', case when idle_s is null then 'unknown' when idle_s < 10 then 'under_10s' when idle_s < 60 then '10s_to_59s' when idle_s < 600 then '1m_to_9m' else '10m_or_more' end)
+      ) d(dim, val) group by 1, 2
+    )
+    select jsonb_build_object('table', true, 'days', $1, 'server_now', now(),
+      'exits', (select count(*) from p),
+      'totals', coalesce((select jsonb_object_agg(dim, o) from (select dim, jsonb_object_agg(val, n) as o from v group by dim) t), '{}'::jsonb),
+      'recent', coalesce((select jsonb_agg(jsonb_strip_nulls(jsonb_build_object('day', day, 'version', version, 'was', was, 'device', device,
+          'screen', screen, 'how', how, 'end', ended, 'gap_s', gap_s, 'pdf', pdfs > 0, 'up_m', up_m, 'opens', opens, 'cv_mb', cv_mb, 'idle_s', idle_s)) order by at desc)
+        from (select * from p order by at desc limit 30) q), '[]'::jsonb))
+  $q$, grp) into r using n;
+  return r;
+end $$;
+
+revoke all on function public.dev_exits(integer) from public, anon, authenticated;
+grant execute on function public.dev_exits(integer) to anon;
 
 commit;
