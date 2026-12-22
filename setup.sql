@@ -1,6 +1,6 @@
 -- BURIN : ตั้งค่าฐานข้อมูล Supabase
 -- วางทั้งไฟล์นี้ใน SQL Editor ของโปรเจกต์ แล้วกด Run รันซ้ำได้ไม่เสียหาย และไม่ลบข้อมูลที่มีอยู่
--- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql, 022_books.sql, 023_platform.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
+-- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql, 022_books.sql, 023_platform.sql, 024_dev_errors.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
 -- ทุกส่วนรันในคราวเดียว ถ้าส่วนใดไม่สำเร็จ ฐานข้อมูลจะกลับเป็นเหมือนก่อนรัน
 
 begin;
@@ -3565,5 +3565,73 @@ end $$;
 revoke all on function public.owner_os_group(text), public.owner_charges_s(), public.owner_net_store(text, text),
   public.owner_alerts(), public.owner_platform(integer) from public, anon, authenticated;
 grant execute on function public.owner_platform(integer) to authenticated;
+
+-- ======== 024_dev_errors.sql ========
+
+-- 024_dev_errors.sql: the weekly round that mends what the app reports (owner 22 Dec 2026)
+-- Rerunnable, deletes nothing. Needs 023.
+-- * dev_errors(days): totals of the error reports only, for the round that looks for what to mend: the message, the
+--   place in the code, how many times, on how many kinds of device, which versions. No account, e-mail or notebook is
+--   in client_errors, and reports people wrote (problem report, ai report) are left out. It reads, nothing else.
+-- * It needs a key of its own in the header X-Burin-Dev-Key. The key is made in the SQL Editor with
+--   select public.dev_key_new();  it is shown that one time and only its hash is kept. A new one ends the old one, and
+--   select public.dev_key_off();  ends it with nothing in its place. No Secret key of the project is involved.
+
+create table if not exists public.dev_keys (
+  hash text primary key,
+  made timestamptz not null default now(),
+  off timestamptz
+);
+alter table public.dev_keys enable row level security;
+revoke all on public.dev_keys from public, anon, authenticated;
+
+create or replace function public.dev_key_off() returns text
+language sql security definer set search_path = public as $$
+  update public.dev_keys set off = now() where off is null;
+  select 'ปิดกุญแจแล้ว'::text;
+$$;
+
+create or replace function public.dev_key_new() returns text
+language plpgsql security definer set search_path = public as $$
+declare k text := 'bdk_' || replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '');
+begin
+  perform public.dev_key_off();
+  insert into public.dev_keys (hash) values (encode(sha256(convert_to(k, 'UTF8')), 'hex'));
+  return k;
+end $$;
+
+create or replace function public.dev_errors(p_days integer) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare k text := coalesce(nullif(current_setting('request.headers', true), '')::json ->> 'x-burin-dev-key', '');
+  n integer := greatest(1, least(coalesce(p_days, 7), 90)); r jsonb;
+begin
+  if not exists (select 1 from public.dev_keys d where d.off is null and d.hash = encode(sha256(convert_to(k, 'UTF8')), 'hex')) then
+    raise exception 'BURIN_DEV';
+  end if;
+  if to_regclass('public.client_errors') is null then return jsonb_build_object('table', false); end if;
+  execute $q$
+    with e as (select x.*, public.owner_os_group(x.device) as g from public.client_errors x
+      where x.at >= now() - make_interval(days => $1) and x.message not in ('ai report', 'problem report'))
+    select jsonb_build_object('table', true, 'days', $1, 'server_now', now(),
+      'errors', (select count(*) from e where message <> 'unclean exit'),
+      'exits', (select count(*) from e where message = 'unclean exit'),
+      'top', coalesce((select jsonb_agg(t order by t.devices desc, t.n desc, t.message) from (
+          select left(message, 200) as message, left(min(place), 200) as place, count(*) as n, count(distinct device) as devices,
+            min(at) as first, max(at) as last, count(*) filter (where g = 'ios') as ios, count(*) filter (where g = 'android') as android,
+            count(*) filter (where g = 'other') as other, (array_agg(distinct version))[1:12] as versions
+          from e where message <> 'unclean exit' group by left(message, 200)
+          order by count(distinct device) desc, count(*) desc, left(message, 200) limit 40) t), '[]'::jsonb),
+      'exit_where', coalesce((select jsonb_agg(t order by t.n desc, t.w) from (
+          select coalesce(substring(place from '(?:^| )w=(\S+)'), '?') as w, g, count(*) as n
+          from e where message = 'unclean exit' group by 1, 2 order by 3 desc, 1 limit 20) t), '[]'::jsonb),
+      'by_version', coalesce((select jsonb_agg(t order by t.last desc) from (
+          select version, count(*) filter (where message <> 'unclean exit') as errors, count(*) filter (where message = 'unclean exit') as exits, max(at) as last
+          from e group by version order by max(at) desc limit 12) t), '[]'::jsonb))
+  $q$ into r using n;
+  return r;
+end $$;
+
+revoke all on function public.dev_key_off(), public.dev_key_new(), public.dev_errors(integer) from public, anon, authenticated;
+grant execute on function public.dev_errors(integer) to anon;
 
 commit;
