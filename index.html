@@ -2,7 +2,7 @@
 <html lang="th">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' capacitor:; script-src 'self' capacitor: 'unsafe-eval' 'sha256-Q5OQ+dKyjOKfpA8e84oCg7CAIliu0pjQ5bxhFIp40/I=' 'sha256-31mQBcub4TC7CAKjkmBj5/glv7CzaN6AmrDx2LR8L8U=' 'sha256-OGixdF+15zN/ycRKTrB1SALVVpBiD6kLdVRNjdxj4cQ=' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://challenges.cloudflare.com; style-src 'self' capacitor: 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' capacitor: data: https://fonts.gstatic.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; img-src * 'self' capacitor: data: blob:; media-src * 'self' capacitor: data: blob:; connect-src * 'self' capacitor: data: blob: http: https: ws: wss:; worker-src 'self' capacitor: blob: https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; frame-src 'self' capacitor: blob: https:; child-src 'self' capacitor: blob: https:; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' capacitor:; script-src 'self' capacitor: 'unsafe-eval' 'sha256-Q5OQ+dKyjOKfpA8e84oCg7CAIliu0pjQ5bxhFIp40/I=' 'sha256-XajJ5uA9KMiuLw2WVeyXbMdcw7ebNgN7jspW1iY/dl8=' 'sha256-OGixdF+15zN/ycRKTrB1SALVVpBiD6kLdVRNjdxj4cQ=' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://challenges.cloudflare.com; style-src 'self' capacitor: 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' capacitor: data: https://fonts.gstatic.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; img-src * 'self' capacitor: data: blob:; media-src * 'self' capacitor: data: blob:; connect-src * 'self' capacitor: data: blob: http: https: ws: wss:; worker-src 'self' capacitor: blob: https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; frame-src 'self' capacitor: blob: https:; child-src 'self' capacitor: blob: https:; object-src 'none'; base-uri 'self'; form-action 'self'">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" type="image/png" href="favicon-64.png">
@@ -23745,6 +23745,24 @@ function roomSeatLeave() {
   clearInterval(SEAT.t); if (!SEAT.code || !SEAT.sb) return;
   Promise.resolve(SEAT.sb.rpc('room_leave', { p_code: SEAT.code, p_seat: LIVE.sid })).catch(() => {}); SEAT.code = null;
 }
+/* connected, yet no presenter in the room (owner 28 Dec 2026: one learner of ten sat at "waiting for the room to open" while
+   the others had the lesson; switch "joinwhy"). A room is only a name: a code with one wrong letter, a room of another lesson
+   (joined before, or taken up again by itself), and a device set to another cloud all connect and then wait for ever. The
+   cloud knows which rooms there are, so the bar says which of them it is, with a button to the code */
+const JW = { up: false };
+const joinWhyOn = () => flagOn('joinwhy');
+function joinWhyEnd() { if (JW.up) { JW.up = false; laBar(null); } }
+async function joinWhy(sb, code, ch, here) {
+  liveStudentPill('รอผู้นำเสนอเปิดห้อง'); if (LIVE.warned) return; LIVE.warned = true;
+  let known = null; /* true, false, or null when the cloud gives no answer */
+  try { const two = (await dbVersion(sb)) >= 2, r = await rkSoon(Promise.resolve(two ? sb.rpc('room_key', { p_code: code }) : sb.from('shares').select('id').eq('id', 'room-' + code).maybeSingle()), 5000, null); if (r && !r.error) known = !!r.data; } catch (e) { known = null; }
+  if (LIVE.ch !== ch || LIVE.gotPage || here()) return;
+  const own = CLOUD.cfg && !CLOUD.cfg.site && (window.BURIN_CONFIG || {}).supabaseUrl;
+  liveStudentPill(known === false ? 'ไม่พบห้องนี้' : 'รอผู้นำเสนอเปิดห้อง'); JW.up = true;
+  laBar(own ? 'เครื่องนี้ตั้งให้ใช้ Supabase ของตัวเอง จึงไม่เห็นห้อง\u00a0' + code + ' ของคนอื่น เปลี่ยนได้ที่เมนู บัญชีและ\u00a0AI หัวข้อ ซิงก์ข้ามเครื่อง'
+    : known === false ? 'ไม่พบห้อง\u00a0' + code + ' เทียบรหัสทีละตัวกับจอผู้นำเสนอ หรือสแกน\u00a0QR ใหม่'
+      : 'ห้อง\u00a0' + code + ' ยังไม่เปิด ถ้าคนอื่นเข้าได้แล้ว รหัสนี้อาจเป็นของคาบก่อน เทียบกับจอผู้นำเสนอ', 'ใส่รหัสใหม่', () => { JW.up = false; const n = LIVE.name; leaveClass(); LIVE.name = n; LIVE.code = ''; openJoin(''); });
+}
 async function studentJoin(code) {
   if (ugBlocked(code)) { /* blocked on this device: not joined, said once with the way back */
     store_ls.del('tp-live-join'); $('#joinSheet').hidden = true;
@@ -23766,6 +23784,9 @@ async function studentJoin(code) {
   let sb; try { sb = await cloudClient(); } catch (e) { liveStudentPill('เชื่อมต่อไม่ได้'); return; }
   { const full = await roomSeat(sb, code);
     if (full) { liveStudentPill('ห้องเต็ม'); laBar('ห้อง ' + code + ' มีผู้เข้าร่วมครบ ' + full + '\u00a0คนแล้ว ตามแผนของผู้นำเสนอ สมุดที่จดยังใช้ได้ ลองอีกครั้งเมื่อมีคนออก หรือบอกผู้นำเสนอ', 'ลองอีกครั้ง', () => studentJoin(code)); return; } }
+  /* another room, maybe another presenter: the key and the clock of the one before would turn away every message of this one */
+  if (joinWhyOn() && RK.tcode !== code) { RK.tcode = code; RK.tpub = null; RK.tx = null; RK.tload = 0; RK.tmax = 0; RK.sawSigned = false; RK.firstWait = null; }
+  if (JW.up) { JW.up = false; laBar(null); }
   await rkMine(); rkLoadTeacher(code, true);
   /* joining again while still connected (the same code typed again, a class link opened twice): the library hands back the
      channel already joined and refuses it ("cannot add presence callbacks ... after subscribe()"), so the learner stayed
@@ -23807,8 +23828,8 @@ async function studentJoin(code) {
   /* is the teacher in the room? if not yet, wait and join by itself the moment the teacher opens it */
   LIVE.gotPage = false;
   const teacherHere = () => { try { const st = ch.presenceState(); return Object.keys(st).some((k) => k.startsWith('teacher-') || (st[k] || []).some((m) => m.role === 'teacher')); } catch (e) { return false; } };
-  ch.on('presence', { event: 'sync' }, () => { if (LIVE.ch === ch) { lqPillSync(); if (MODOK.liveask) lqRoom('sync'); } if (!LIVE.ready) return; if (teacherHere()) { if (!RK.tpub) rkLoadTeacher(code); if (!LIVE.gotPage) { liveSend('join', { sid: LIVE.sid, name: LIVE.name }); liveStudentPill('เชื่อมต่อแล้ว กำลังรับหน้าจากผู้นำเสนอ'); } } else if (!LIVE.gotPage) noTeacher(); });
-  const noTeacher = () => { liveStudentPill('รอผู้นำเสนอเปิดห้อง'); if (!LIVE.warned) { LIVE.warned = true; lpFold(false); toast('ยังไม่พบผู้นำเสนอในห้อง ' + code + ' ตรวจว่ารหัสถูก และผู้นำเสนอกดเปิดห้องเรียนสดอยู่ ระบบจะเชื่อมให้เองเมื่อผู้นำเสนอเปิด', 6000); } };
+  ch.on('presence', { event: 'sync' }, () => { if (LIVE.ch === ch) { lqPillSync(); if (MODOK.liveask) lqRoom('sync'); } if (!LIVE.ready) return; if (teacherHere()) { joinWhyEnd(); if (!RK.tpub) rkLoadTeacher(code); if (!LIVE.gotPage) { liveSend('join', { sid: LIVE.sid, name: LIVE.name }); liveStudentPill('เชื่อมต่อแล้ว กำลังรับหน้าจากผู้นำเสนอ'); } } else if (!LIVE.gotPage) noTeacher(); });
+  const noTeacher = () => { if (joinWhyOn() && !S.show) { joinWhy(sb, code, ch, teacherHere); return; } liveStudentPill('รอผู้นำเสนอเปิดห้อง'); if (!LIVE.warned) { LIVE.warned = true; lpFold(false); toast('ยังไม่พบผู้นำเสนอในห้อง ' + code + ' ตรวจว่ารหัสถูก และผู้นำเสนอกดเปิดห้องเรียนสดอยู่ ระบบจะเชื่อมให้เองเมื่อผู้นำเสนอเปิด', 6000); } };
   LIVE.warned = false;
   clearInterval(LIVE.askT); let tries = 0;
   LIVE.askT = setInterval(() => { if (LIVE.gotPage || LIVE.ch !== ch || ++tries > 40) { clearInterval(LIVE.askT); return; } if (LIVE.ready) liveSend('join', { sid: LIVE.sid, name: LIVE.name }); if (tries === 3 && !teacherHere()) noTeacher(); }, 4000);
@@ -24004,7 +24025,7 @@ function stuPartsLater(tpid) {
 async function studentGotPage(d) {
   if (!d || typeof d.tpid !== 'string') return;
   if (S.show) $('#presentWait').hidden = true;
-  if (!LIVE.gotPage) { LIVE.gotPage = true; liveStudentPill('เชื่อมต่อแล้ว'); }
+  if (!LIVE.gotPage) { LIVE.gotPage = true; joinWhyEnd(); liveStudentPill('เชื่อมต่อแล้ว'); }
   /* how far the teacher's clock is from this one (the smallest gap seen is the clock gap plus the quickest delivery),
      so a lead older than 30 s is known whatever the clocks say (task 2.19) */
   if (isFinite(d.rev) && !d.bg) { const sk = Date.now() - d.rev; if (LIVE.skew == null || sk < LIVE.skew) LIVE.skew = sk; }
@@ -27578,7 +27599,7 @@ async function deckExportPptx() {
 }
 
 /* ---------- new version notice (own website only) ---------- */
-const BUILD = '1798113286';
+const BUILD = '1798425003';
 let updShown = false;
 async function checkUpdate() {
   if (BUILD.startsWith('__') || (window.claude && window.claude.use) || updShown || !navigator.onLine) return;
@@ -27604,7 +27625,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) chec
 setInterval(checkUpdate, 30 * 60 * 1000); setTimeout(checkUpdate, 8000);
 
 /* ---------- version and what is new ---------- */
-const VERSION = '20261224-34ee4534';
+const VERSION = '20261228-fae7155f';
 /* what is new (app/whatsnew.json, m/whatsnew.js): the page only knows the number of this release's list */
 const WN_ID = 112;
 function renderVersion() { const el = $('#verNote'); if (el) el.innerHTML = 'เวอร์ชัน <span class="nowrap">' + esc(VERSION.startsWith('__') ? 'ในเครื่อง (ยังไม่ได้ประกอบ)' : VERSION) + '</span>'; }
