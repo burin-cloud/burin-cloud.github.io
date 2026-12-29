@@ -1,6 +1,6 @@
 -- BURIN : ตั้งค่าฐานข้อมูล Supabase
 -- วางทั้งไฟล์นี้ใน SQL Editor ของโปรเจกต์ แล้วกด Run รันซ้ำได้ไม่เสียหาย และไม่ลบข้อมูลที่มีอยู่
--- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql, 022_books.sql, 023_platform.sql, 024_dev_errors.sql, 025_dev_exits.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
+-- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql, 022_books.sql, 023_platform.sql, 024_dev_errors.sql, 025_dev_exits.sql, 026_seats.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
 -- ทุกส่วนรันในคราวเดียว ถ้าส่วนใดไม่สำเร็จ ฐานข้อมูลจะกลับเป็นเหมือนก่อนรัน
 
 begin;
@@ -3706,5 +3706,54 @@ end $$;
 
 revoke all on function public.dev_exits(integer) from public, anon, authenticated;
 grant execute on function public.dev_exits(integer) to anon;
+
+-- ======== 026_seats.sql ========
+
+-- 026: which devices have the seats of an account (needs 006 and 010).
+-- Until now the oldest sign-in kept its seat until 60 idle days, so an old browser or an app installed again held the only
+-- seat of a free account and the iPad in use was the one refused. Now a device used in the last devices_fresh_days days
+-- comes before one that was not; between two that are both in use the earlier sign-in still comes first, so a second device
+-- does not push the first one out. The device that asks is in use by asking. One account can also be given its own number of devices (account_limits.devices).
+-- Runs again safely; deletes nothing and signs nobody out.
+
+alter table public.account_limits add column if not exists devices int;
+comment on column public.account_limits.devices is 'devices this account may use at once; empty: by its plan; 0: no limit';
+
+insert into public.burin_settings (key, value, note) values
+  ('devices_fresh_days', '7', 'a device used within this many days gets a seat before one that was not; empty: the earliest sign-in first')
+on conflict (key) do nothing;
+
+create or replace function public.devices_of(p_owner uuid) returns bigint
+language sql stable security definer set search_path = public as $$
+  select coalesce((select l.devices::bigint from public.account_limits l where l.owner = p_owner and l.devices >= 0),
+    public.plan_limit(p_owner, 'devices'), public.burin_num('devices_max', 0));
+$$;
+
+create or replace function public.device_seats(p_owner uuid, p_me uuid)
+returns table (session uuid, made timestamptz, active timestamptz, agent text, screen boolean, idle boolean, seat boolean)
+language sql stable security definer set search_path = public as $$
+  with s as (
+    select x.id, x.created_at as made,
+      greatest(x.created_at, x.updated_at, public.ts_or_null(to_jsonb(x) ->> 'refreshed_at'),
+        (select max(greatest(r.created_at, r.updated_at)) from auth.refresh_tokens r where r.session_id = x.id)) as active,
+      to_jsonb(x) ->> 'user_agent' as agent
+    from auth.sessions x
+    where x.user_id = p_owner and (public.ts_or_null(to_jsonb(x) ->> 'not_after') is null or public.ts_or_null(to_jsonb(x) ->> 'not_after') > now())
+  ), k as (
+    select s.*, coalesce(d.screen, false) as screen,
+      coalesce(s.id is distinct from p_me and public.burin_num('devices_idle_days', 0) > 0
+        and s.active < now() - make_interval(days => public.burin_num('devices_idle_days', 0)::int), false) as idle,
+      coalesce(s.id is distinct from p_me and public.burin_num('devices_fresh_days', 0) > 0
+        and s.active < now() - make_interval(days => public.burin_num('devices_fresh_days', 0)::int), false) as old
+    from s left join public.account_devices d on d.session = s.id and d.owner = p_owner
+  )
+  select k.id, k.made, k.active, k.agent, k.screen, k.idle,
+    not k.screen and not k.idle and public.devices_of(p_owner) > 0
+      and row_number() over (partition by (not k.screen and not k.idle)
+        order by k.old, case when k.old then k.active end desc, k.made, k.id) <= public.devices_of(p_owner)
+  from k;
+$$;
+
+revoke all on function public.devices_of(uuid), public.device_seats(uuid, uuid) from public, anon, authenticated;
 
 commit;
