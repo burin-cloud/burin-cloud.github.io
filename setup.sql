@@ -1,6 +1,6 @@
 -- BURIN : ตั้งค่าฐานข้อมูล Supabase
 -- วางทั้งไฟล์นี้ใน SQL Editor ของโปรเจกต์ แล้วกด Run รันซ้ำได้ไม่เสียหาย และไม่ลบข้อมูลที่มีอยู่
--- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql, 022_books.sql, 023_platform.sql, 024_dev_errors.sql, 025_dev_exits.sql, 026_seats.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
+-- ไฟล์นี้ประกอบจาก 001_base.sql, 002_central.sql, 003_marks.sql, 004_show.sql, 005_plans.sql, 006_limits.sql, 007_listeners.sql, 008_consent.sql, 009_purchases.sql, 010_free.sql, 011_learner.sql, 012_change.sql, 013_pages.sql, 014_ai.sql, 015_ai_tiers.sql, 016_owner.sql, 017_money.sql, 018_usage.sql, 019_cost.sql, 020_live.sql, 021_skip.sql, 022_books.sql, 023_platform.sql, 024_dev_errors.sql, 025_dev_exits.sql, 026_seats.sql, 027_lift.sql ด้วย tools/sql_build.py ห้ามแก้ไฟล์นี้โดยตรง
 -- ทุกส่วนรันในคราวเดียว ถ้าส่วนใดไม่สำเร็จ ฐานข้อมูลจะกลับเป็นเหมือนก่อนรัน
 
 begin;
@@ -3755,5 +3755,119 @@ language sql stable security definer set search_path = public as $$
 $$;
 
 revoke all on function public.devices_of(uuid), public.device_seats(uuid, uuid) from public, anon, authenticated;
+
+-- ======== 027_lift.sql ========
+
+-- 027_lift.sql: the detailed 3D copy of a picture (task 1.4-ฎ, owner 29 Dec 2026). Builds on 005, 006 and 009. Safe to run
+-- again. It adds one table and new functions and changes nothing that is there: plans, purchases and AI stay as they are.
+--
+-- The server function "lift" (supabase/functions/lift) has a picture made into a real 3D model by a paid service. Each
+-- piece costs real money, so the database decides who may start one, and it is closed until the owner opens it:
+--   lift_on        '1' opens it; empty: closed for everyone
+--   lift_creator   pieces a month in the creator plan (3); lift_<plan> for another plan, empty: none
+--   lift_trial     pieces a month while the store still gives the plan for free (0, owner 29 Dec 2026)
+--   lift_cost      what one piece costs us, in satang (1400), counted when it starts
+--   lift_pool      satang a month for everyone together (100000 = 1,000 baht); past it, it waits for next month
+-- account_limits.lift_extra: pieces given to one account beside its plan (by hand now, a pack from the store later).
+-- A piece that failed gives its right back, but what it cost still counts in the pool.
+
+alter table public.account_limits add column if not exists lift_extra integer;
+comment on column public.account_limits.lift_extra is 'detailed 3D pieces given to this account beside its plan, all time';
+
+insert into public.burin_settings (key, value, note) values
+  ('lift_on', null, 'detailed 3D pieces: 1 opens it, empty: closed'),
+  ('lift_creator', '3', 'detailed 3D pieces a month in the creator plan'),
+  ('lift_trial', '0', 'detailed 3D pieces a month during a free trial'),
+  ('lift_cost', '1400', 'what one detailed 3D piece costs us, in satang'),
+  ('lift_pool', '100000', 'satang a month for the detailed 3D pieces of everyone together')
+on conflict (key) do nothing;
+
+create table if not exists public.lift_jobs (
+  id uuid primary key default gen_random_uuid(),
+  owner uuid not null references auth.users (id) on delete cascade,
+  at timestamptz not null default now(),
+  state text not null default 'new' check (state in ('new', 'view', 'turn', 'mesh', 'done', 'failed')),
+  extra boolean not null default false,
+  ref text,                                    -- the request at the service that is running now
+  cost numeric not null default 0,             -- satang
+  why text
+);
+create index if not exists lift_jobs_owner on public.lift_jobs (owner, at);
+create index if not exists lift_jobs_at on public.lift_jobs (at);
+alter table public.lift_jobs enable row level security;
+revoke all on public.lift_jobs from anon, authenticated;
+
+create or replace function public.lift_month() returns timestamptz
+language sql stable set search_path = public as $$
+  select date_trunc('month', now() at time zone 'Asia/Bangkok') at time zone 'Asia/Bangkok';
+$$;
+
+-- may this account start a piece now: { ok, why, of, used, extra }
+create or replace function public.lift_state(p_owner uuid) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare trial boolean := false; n_of bigint; n_used bigint; n_extra bigint; n_open bigint; spent numeric; why text;
+begin
+  n_of := coalesce(public.plan_limit(p_owner, 'lift'), 0);
+  if n_of > 0 and exists (select 1 from public.purchases p join public.store_products s on s.product = p.product
+      where p.owner = p_owner and s.kind = 'plan' and p.trial and public.purchase_live(p))
+     and not exists (select 1 from public.purchases p join public.store_products s on s.product = p.product
+      where p.owner = p_owner and s.kind in ('plan', 'life') and not p.trial and public.purchase_live(p)) then
+    trial := true; n_of := least(n_of, public.burin_num('lift_trial', 0));
+  end if;
+  select count(*) into n_used from public.lift_jobs j where j.owner = p_owner and not j.extra and j.state <> 'failed' and j.at >= public.lift_month();
+  select greatest(coalesce((select l.lift_extra from public.account_limits l where l.owner = p_owner), 0)
+    - (select count(*) from public.lift_jobs j where j.owner = p_owner and j.extra and j.state <> 'failed'), 0) into n_extra;
+  -- one at a time for a person; one left behind for an hour no longer holds the next one up
+  select count(*) into n_open from public.lift_jobs j where j.owner = p_owner and j.state not in ('done', 'failed') and j.at > now() - interval '1 hour';
+  select coalesce(sum(j.cost), 0) into spent from public.lift_jobs j where j.at >= public.lift_month();
+  why := case
+    when public.burin_setting('lift_on') is distinct from '1' then 'off'
+    when n_of = 0 and n_extra = 0 then case when trial then 'trial' else 'plan' end
+    when n_open > 0 then 'busy'
+    when n_used >= n_of and n_extra = 0 then 'month'
+    when spent + public.burin_num('lift_cost', 1400) > public.burin_num('lift_pool', 0) then 'pool'
+  end;
+  return jsonb_build_object('ok', why is null, 'why', why, 'of', n_of, 'used', n_used, 'extra', n_extra);
+end $$;
+
+-- starts one: takes the right and the money first, so that two devices at once cannot start one too many
+create or replace function public.lift_begin(p_owner uuid) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare st jsonb; j uuid;
+begin
+  perform pg_advisory_xact_lock(hashtext('burin-lift'));
+  st := public.lift_state(p_owner);
+  if not (st ->> 'ok')::boolean then return st; end if;
+  insert into public.lift_jobs (owner, extra, cost)
+    values (p_owner, (st ->> 'used')::bigint >= (st ->> 'of')::bigint, public.burin_num('lift_cost', 1400)) returning id into j;
+  return public.lift_state(p_owner) || jsonb_build_object('ok', true, 'why', null, 'id', j);
+end $$;
+
+create or replace function public.lift_get(p_owner uuid, p_id uuid) returns jsonb
+language sql stable security definer set search_path = public as $$
+  select jsonb_build_object('state', j.state, 'ref', j.ref, 'why', j.why, 'age', extract(epoch from now() - j.at)::bigint)
+  from public.lift_jobs j where j.id = p_id and j.owner = p_owner;
+$$;
+
+-- one step on, only from the state the caller saw: of two devices that look at once, one goes on
+create or replace function public.lift_step(p_owner uuid, p_id uuid, p_from text, p_to text, p_ref text default null, p_why text default null)
+returns boolean language plpgsql security definer set search_path = public as $$
+begin
+  update public.lift_jobs j set state = p_to, ref = coalesce(p_ref, j.ref), why = left(p_why, 60)
+    where j.id = p_id and j.owner = p_owner and j.state = p_from and j.state not in ('done', 'failed');
+  return found;
+end $$;
+
+-- what the app shows
+create or replace function public.my_lift() returns jsonb
+language sql stable security definer set search_path = public as $$
+  select case when auth.uid() is null then null else public.lift_state(auth.uid()) end;
+$$;
+
+revoke all on function public.lift_month(), public.lift_state(uuid), public.lift_begin(uuid), public.lift_get(uuid, uuid),
+  public.lift_step(uuid, uuid, text, text, text, text), public.my_lift() from public, anon, authenticated;
+grant execute on function public.lift_state(uuid), public.lift_begin(uuid), public.lift_get(uuid, uuid),
+  public.lift_step(uuid, uuid, text, text, text, text) to service_role;
+grant execute on function public.my_lift() to authenticated;
 
 commit;
